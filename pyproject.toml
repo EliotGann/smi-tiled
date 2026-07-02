@@ -11,10 +11,9 @@ license = "NIST-PD-fallback"
 authors = [
     {name = "SMI Beamline / NSLS-II"},
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -28,7 +27,7 @@ dependencies = [
     "scipy",
     "xarray",
     "pandas",
-    "scikit-image",
+    "scikit-image>=0.26,<0.27",
     "h5py",
     "tqdm",
 ]
@@ -89,12 +88,12 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "osx-arm64"]
 
 [tool.pixi.dependencies]
-python = ">=3.10,<3.14"
+python = ">=3.11,<3.14"
 numpy = "*"
 scipy = "*"
 xarray = "*"
 pandas = "*"
-scikit-image = "*"
+scikit-image = ">=0.26,<0.27"
 h5py = "*"
 tqdm = "*"
 matplotlib = ">=3.10.9,<4"
