@@ -55,6 +55,27 @@ def test_to_dataarray_default_returns_iq(sample_result):
     assert da.attrs["source"] == "merged_iq"
 
 
+def test_to_dataarray_includes_resolved_reduction_parameters(sample_result):
+    params = {
+        "schema": "smi_tiled.resolved_reduction_parameters.v1",
+        "saxs": {
+            "sample_detector_distance_mm": 1954.0,
+            "beam_center_row_px": 812.5,
+            "beam_center_col_px": 731.25,
+        },
+    }
+    object.__setattr__(sample_result, "reduction_parameters", params)
+
+    da = sample_result.to_dataarray()
+
+    assert da.attrs["smi_reduction_parameters_schema"] == params["schema"]
+    assert da.attrs["saxs_sdd_mm"] == 1954.0
+    assert da.attrs["saxs_beam_center_row_px"] == 812.5
+    decoded = json.loads(da.attrs["smi_reduction_parameters"])
+    assert decoded["saxs"]["sample_detector_distance_mm"] == 1954.0
+    assert decoded["saxs"]["beam_center_col_px"] == 731.25
+
+
 def test_to_dataarray_merged_qchi(sample_result):
     da = sample_result.to_dataarray("merged_qchi")
     assert da.dims == ("q", "chi")

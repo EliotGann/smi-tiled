@@ -105,10 +105,11 @@ Functions taking either form:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time as _time
 import warnings
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence, Tuple
 
@@ -127,6 +128,107 @@ from smi_tiled.loader import (
     WAXSGeometry,
     resolve_saxs_geometry,
 )
+
+
+def _json_safe(value: Any) -> Any:
+    """Return a JSON-serializable representation for provenance attrs."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if is_dataclass(value):
+        return _json_safe(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return item()
+        except Exception:
+            pass
+    return str(value)
+
+
+def _mask_spec_summary(mask: Any) -> dict[str, Any] | None:
+    """Compactly describe a mask input without embedding large polygons."""
+    if mask is None:
+        return None
+    if isinstance(mask, Path):
+        return {"type": "path", "path": str(mask)}
+    if isinstance(mask, str):
+        return {"type": "path", "path": mask}
+    if isinstance(mask, dict):
+        blob = json.dumps(_json_safe(mask), sort_keys=True, separators=(",", ":"))
+        return {
+            "type": "dict",
+            "sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(),
+        }
+    return {"type": type(mask).__name__, "repr": str(mask)}
+
+
+def _attach_reduction_parameter_attrs(
+    obj: xr.Dataset | xr.DataArray | None,
+    params: dict[str, Any],
+) -> xr.Dataset | xr.DataArray | None:
+    """Attach resolved physical reduction parameters as serializable attrs."""
+    if obj is None:
+        return None
+    safe = _json_safe(params)
+    attrs: dict[str, Any] = {
+        "smi_reduction_parameters_schema": "smi_tiled.resolved_reduction_parameters.v1",
+        "smi_reduction_parameters": json.dumps(safe, sort_keys=True),
+    }
+    saxs = safe.get("saxs") if isinstance(safe, dict) else None
+    if isinstance(saxs, dict):
+        attrs.update({
+            "saxs_sdd_mm": saxs.get("sample_detector_distance_mm"),
+            "saxs_beam_center_row_px": saxs.get("beam_center_row_px"),
+            "saxs_beam_center_col_px": saxs.get("beam_center_col_px"),
+            "saxs_poni1_m": saxs.get("poni1_m"),
+            "saxs_poni2_m": saxs.get("poni2_m"),
+            "saxs_energy_kev": saxs.get("energy_kev"),
+            "saxs_wavelength_angstrom": saxs.get("wavelength_angstrom"),
+            "saxs_active_beamstop": saxs.get("active_beamstop"),
+        })
+    waxs = safe.get("waxs") if isinstance(safe, dict) else None
+    if isinstance(waxs, dict):
+        attrs.update({
+            "waxs_sdd_mm": waxs.get("sample_detector_distance_mm"),
+            "waxs_beam_center_row_px": waxs.get("beam_center_row_px"),
+            "waxs_beam_center_col_px": waxs.get("beam_center_col_px"),
+            "waxs_energy_kev": waxs.get("energy_kev"),
+            "waxs_wavelength_angstrom": waxs.get("wavelength_angstrom"),
+        })
+    obj.attrs.update({k: v for k, v in attrs.items() if v is not None})
+    return obj
+
+
+def _attach_reduction_parameters_to_products(
+    result: "CombinedReductionResult",
+) -> None:
+    """Attach resolved reduction parameters to every xarray product."""
+    params = result.reduction_parameters
+    if not params:
+        return
+    for product in (result.merged_qchi, result.merged_iq, result.per_frame_iq):
+        _attach_reduction_parameter_attrs(product, params)
+    for det_result in (result.saxs, result.waxs):
+        if not det_result:
+            continue
+        for product in det_result.values():
+            if isinstance(product, (xr.Dataset, xr.DataArray)):
+                _attach_reduction_parameter_attrs(product, params)
+    if result.per_frame_qchi:
+        for product in result.per_frame_qchi.values():
+            _attach_reduction_parameter_attrs(product, params)
+    if result.line_cuts:
+        for product in result.line_cuts.values():
+            _attach_reduction_parameter_attrs(product, params)
+    _attach_reduction_parameter_attrs(result.peak_fits, params)
 
 
 # ===================================================================
@@ -2127,6 +2229,10 @@ class CombinedReductionResult:
     per_frame_qchi: dict[str, xr.Dataset] | None = None
     line_cuts: dict[str, xr.Dataset] | None = None
     peak_fits: xr.Dataset | None = None
+    #: Resolved, physically meaningful reduction parameters used to produce
+    #: the outputs.  Values are absolute (for example SDD in mm), not just
+    #: caller-supplied offsets.
+    reduction_parameters: dict[str, Any] | None = None
 
     def to_dataarray(
         self,
@@ -2196,7 +2302,10 @@ class CombinedReductionResult:
             "incident_angle_deg": self.incident_angle_deg,
             "source":             key,
         })
-        return da.assign_attrs(new_attrs)
+        out = da.assign_attrs(new_attrs)
+        if self.reduction_parameters:
+            _attach_reduction_parameter_attrs(out, self.reduction_parameters)
+        return out
 
 
 @dataclass(frozen=True)
@@ -3892,6 +4001,8 @@ def reduce_smi_combined(
 
     # -- WAXS branch --
     waxs_result: dict[str, Any] | None = None
+    waxs_geo = None
+    waxs_cal = None
     t_waxs_start = t_waxs_end = _time.perf_counter()
     if has_waxs:
         _t_debug = _time.perf_counter()
@@ -4041,6 +4152,121 @@ def reduce_smi_combined(
     if _pfq:
         per_frame_qchi_map = _pfq
 
+    detector_kinds = tuple(
+        name for name, present in (("saxs", has_saxs), ("waxs", has_waxs))
+        if present
+    )
+    reduction_parameters: dict[str, Any] = {
+        "schema": "smi_tiled.resolved_reduction_parameters.v1",
+        "uid": uid,
+        "scan_id": scan_info.get("scan_id"),
+        "sample_name": scan_info.get("sample_name"),
+        "detector_kinds": detector_kinds,
+        "geometry": geometry,
+        "incident_angle_deg": incident_angle_deg,
+        "grid": {"n_q": n_q, "n_chi": n_chi},
+        "corrections": {
+            "solid_angle_correction": solid_angle_correction,
+            "dezinger_threshold": dezinger_threshold,
+            "dezinger_kernel": dezinger_kernel,
+            "pixel_splitting": pixel_splitting,
+        },
+        "input_offsets": {
+            "saxs_beam_delta_px": saxs_beam_delta_px,
+            "waxs_beam_delta_px": waxs_beam_delta_px,
+            "saxs_distance_delta_mm": saxs_distance_delta_mm,
+        },
+        "masks": {
+            "saxs": _mask_spec_summary(saxs_mask) if has_saxs else None,
+            "waxs": _mask_spec_summary(waxs_mask) if has_waxs else None,
+        },
+        "dynamic_saxs": {
+            "q_cutoff_nm_inv": saxs_q_cutoff,
+            "agbh_ring_order": saxs_agbh_ring_order,
+            "q_margin_fraction": saxs_q_margin_fraction,
+        },
+    }
+    if saxs_geo is not None:
+        reduction_parameters["saxs"] = {
+            "detector": "pil2M",
+            "sample_detector_distance_mm": saxs_geo.dist_m * 1000.0,
+            "dist_m": saxs_geo.dist_m,
+            "poni1_m": saxs_geo.poni1_m,
+            "poni2_m": saxs_geo.poni2_m,
+            "pixel1_m": saxs_geo.pixel1_m,
+            "pixel2_m": saxs_geo.pixel2_m,
+            "beam_center_row_px": saxs_geo.beam_center_row_px,
+            "beam_center_col_px": saxs_geo.beam_center_col_px,
+            "energy_kev": saxs_geo.energy_ev / 1000.0,
+            "energy_ev": saxs_geo.energy_ev,
+            "wavelength_m": saxs_geo.wavelength_m,
+            "wavelength_angstrom": saxs_geo.wavelength_m * 1e10,
+            "rot1": saxs_geo.rot1,
+            "rot2": saxs_geo.rot2,
+            "rot3": saxs_geo.rot3,
+            "active_beamstop": saxs_geo.active_beamstop,
+            "beamstop_pos_mm": saxs_geo.beamstop_pos_mm,
+            "reference_motors": {
+                "pil2M_motor_x_mm": saxs_geo.motor_x_mm,
+                "pil2M_motor_y_mm": saxs_geo.motor_y_mm,
+                "pil2M_motor_z_mm": saxs_geo.motor_z_mm,
+                "piezo_z_um": saxs_geo.piezo_z_um,
+            },
+        }
+    if waxs_geo is not None:
+        waxs_distance_mm = (
+            float(waxs_cal.sample_distance_mm)
+            if waxs_cal is not None else waxs_geo.dist_m * 1000.0
+        )
+        waxs_energy_kev = (
+            float(waxs_cal.energy_kev)
+            if waxs_cal is not None else waxs_geo.energy_ev / 1000.0
+        )
+        waxs_wavelength_m = (
+            float(waxs_cal.wavelength_nm) * 1e-9
+            if waxs_cal is not None else waxs_geo.wavelength_m
+        )
+        waxs_panels = (
+            waxs_cal.make_panel_specs()
+            if waxs_cal is not None else waxs_geo.panels
+        )
+        reduction_parameters["waxs"] = {
+            "detector": "pil900KW",
+            "sample_detector_distance_mm": waxs_distance_mm,
+            "metadata_sample_detector_distance_mm": waxs_geo.dist_m * 1000.0,
+            "pixel_size_mm": (float(waxs_cal.pixel_size_mm)
+                              if waxs_cal is not None else waxs_geo.pixel_m * 1000.0),
+            "beam_center_row_px": (float(waxs_cal.beam_center_row)
+                                   if waxs_cal is not None else waxs_geo.beam_center_row_px),
+            "beam_center_col_px": (float(waxs_cal.beam_center_col)
+                                   if waxs_cal is not None else waxs_geo.beam_center_col_px),
+            "energy_kev": waxs_energy_kev,
+            "energy_ev": waxs_energy_kev * 1000.0,
+            "wavelength_m": waxs_wavelength_m,
+            "wavelength_angstrom": waxs_wavelength_m * 1e10,
+            "theta_zero_deg": (float(waxs_cal.theta_zero_deg)
+                               if waxs_cal is not None else waxs_geo.theta_zero_deg),
+            "sample_offset_x_mm": (float(waxs_cal.sample_offset_x_mm)
+                                   if waxs_cal is not None else waxs_geo.sample_offset_x_mm),
+            "sample_offset_z_mm": (float(waxs_cal.sample_offset_z_mm)
+                                   if waxs_cal is not None else waxs_geo.sample_offset_z_mm),
+            "beam_col_per_arc_deg": (float(waxs_cal.beam_col_per_arc_deg)
+                                     if waxs_cal is not None else waxs_beam_col_per_arc_deg),
+            "rotation_k": (int(waxs_cal.rotation_k)
+                           if waxs_cal is not None else waxs_geo.rotation_k),
+            "panels": [
+                {
+                    "col_start": (p.image_cols.start if hasattr(p, "image_cols") else p.col_start),
+                    "col_end": (p.image_cols.stop if hasattr(p, "image_cols") else p.col_end),
+                    "offset_deg": p.offset_deg,
+                    "row_shift_px": p.row_shift_px,
+                    "col_shift_px": p.col_shift_px,
+                    "delta_deg": getattr(p, "delta_deg", 0.0),
+                }
+                for p in waxs_panels
+            ],
+        }
+
     result = CombinedReductionResult(
         uid=uid,
         scan_info=scan_info,
@@ -4053,6 +4279,7 @@ def reduce_smi_combined(
         geometry=geometry,
         incident_angle_deg=incident_angle_deg,
         per_frame_qchi=per_frame_qchi_map,
+        reduction_parameters=reduction_parameters,
     )
 
     # ---- Optional derived-analysis stages -------------------------------
@@ -4067,4 +4294,5 @@ def reduce_smi_combined(
         apply_line_cuts(result, list(line_cuts))
     if peak_fits:
         apply_peak_fits(result, list(peak_fits))
+    _attach_reduction_parameters_to_products(result)
     return result
