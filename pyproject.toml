@@ -34,7 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 tiled = [
-    "tiled[client]>=0.1.0a74",
+    "tiled[client]>=0.2.23",
     "bluesky-tiled-plugins",
 ]
 # `upload` layers on `tiled`; pip users should install with

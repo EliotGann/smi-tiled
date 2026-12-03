@@ -11,4 +11,5 @@ beamstop-offsets-format
 motor-conventions
 pyhyperscattering-compat
 derived-products-migration
+scan-loading-performance
 ```
