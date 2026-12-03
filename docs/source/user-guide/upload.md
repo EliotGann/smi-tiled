@@ -1,157 +1,66 @@
 # Tiled upload
 
-```{note}
-The upload subsystem is **scaffolded** but not fully implemented at
-this time.  The class shape, schema, hash, and CLI are final; the
-write/read methods raise `NotImplementedError("sandbox not wired")`.
-Provisioning the sandbox Tiled server is the next concrete piece of
-work.  See `ROADMAP` in the README.
-```
-
-The goal of the upload subsystem is to **cache reduced data** in a
-writable Tiled catalog so downstream consumers can fetch results
-without re-running the reduction.
-
-## Use case
-
-A single reduction at SMI takes a few seconds (or longer for large
-multi-frame scans).  Running 10–50 of these from a notebook or GUI is
-slow enough to be annoying.  Caching the result in a Tiled sandbox
-means subsequent fetches are just an HTTP read.
-
-The same cache also lets multiple users / multiple tools share the
-results of a "blessed" reduction without each re-running it.
-
-## High-level API
+Reduce a source run from `smi/migration` and publish its results to
+`smi/processed`. The destination catalog must already exist and the Tiled
+workstation must have `TILED_BLUESKY_WRITING_API_KEY_SMI` set, as in the
+SMI profile collection. Install the `tiled,upload` extras. Leave `TILED_API_KEY`
+unset: reads use your Tiled login, and only the writing client uses the local key.
+Each new container, dataset, variable, and coordinate receives the access tags
+of the source node in `smi/migration`. Missing tags or a differently tagged
+destination group prevent upload. The UID node records `source_uid` and
+`source_catalog` so a reduction can be traced to its run.
 
 ```python
 from smi_tiled.upload import UploadSession
 
-session = UploadSession(
-    tiled_uri="https://tiled-sandbox.nsls2.bnl.gov",
-    catalog="smi-reduced",
-    proposal_id="2026-1",         # optional grouping
-)
-
-# Reduce + upload in one call:
-result = session.reduce_and_upload(
-    uid="6e61b977-…",
-    n_q=2000, n_chi=360,
-    overwrite="if_stale",
-)
-
-# Or upload a pre-computed result:
-from smi_tiled import reduce_smi_combined
-r = reduce_smi_combined(uid="…")
-session.upload(r)
-
-# Later: fetch without re-computing
-iq = session.get_merged_iq("6e61b977-…")
-qchi = session.get_merged_qchi("6e61b977-…")
+session = UploadSession("https://tiled.nsls2.bnl.gov")
+uploaded = session.reduce_and_upload(uid, overwrite="never")
+iq = session.get_merged_iq(uid)  # xarray.Dataset, including coordinates
 ```
 
-See {class}`smi_tiled.upload.UploadSession`.
-
-## Catalog hierarchy
-
-```
-smi-reduced/
-  <proposal_id>/         ← optional top-level grouping
-    <uid>/               ← one node per source scan
-      merged_iq          ← xr.Dataset on (q,)
-      merged_qchi        ← xr.Dataset on (q, chi)
-      per_frame_iq       ← xr.Dataset on (frame, q)    [if present]
-```
-
-If `proposal_id=None`, the flat layout `<catalog>/<uid>/<product>` is
-used.
-
-Each `<uid>` node carries the full reduction provenance as metadata
-(see {data}`smi_tiled.upload.schema.PROVENANCE_FIELDS`), including a
-**reduction hash** for staleness detection.
-
-## Staleness via reduction_hash
-
-The hash is computed from the canonical JSON of all reduction
-parameters that affect the output (n_q, n_chi, pixel_splitting, mask
-contents, dezinger threshold, calibration version, etc.).  Two calls
-with semantically equivalent parameters produce identical hashes.
-
-```python
-from smi_tiled.upload import reduction_hash
-
-h = reduction_hash({
-    "uid": "…",
-    "n_q": 2000, "n_chi": 360,
-    "pixel_splitting": 3,
-    "saxs_q_cutoff": 0.6,
-    # … any reduction param
-})
-# → "sha256:015abd7f5cc57a2d"
-```
-
-The `overwrite` policy on {meth}`~smi_tiled.upload.UploadSession.upload`
-uses this hash:
-
-| Policy | Behavior |
-|---|---|
-| `"never"` | Skip if node exists; return existing URL |
-| `"always"` | Overwrite unconditionally |
-| `"if_stale"` (default) | Overwrite only if the stored hash differs |
-
-## CLI
+For an existing `CombinedReductionResult`, use `session.upload(result)`.
+The single-scan CLI uses the same writer:
 
 ```bash
-# Upload one scan
-smi-upload upload --uid abc123 --tiled-uri https://… --catalog smi-reduced
-
-# Batch (search the source catalog, reduce, upload each)
-smi-upload batch --sample MyFilm --since 2026-05-01 --tiled-uri https://…
-
-# Check whether a scan is cached and whether it's stale
-smi-upload status --uid abc123 --tiled-uri https://…
+smi-upload upload --tiled-uri https://tiled.nsls2.bnl.gov --uid "$uid" --overwrite never
+smi-upload status --tiled-uri https://tiled.nsls2.bnl.gov --uid "$uid"
 ```
 
-See {mod}`smi_tiled.upload.cli`.
+## Layout and repeat uploads
 
-## Sandbox setup
+Each source UID has a container under the destination catalog (or under
+`<catalog>/<proposal_id>` if a grouping was requested). Its metadata holds
+the source identity, resolved reduction parameters, reduction hash, timestamp,
+and `active_revision`. Under that revision, datasets `merged_iq`,
+`merged_qchi`, `per_frame_iq`, and `peak_fits` are written when present.
+`per_frame_qchi` and `line_cuts` are groups of datasets. Only reduced
+products are published; detector images stay in the source catalog.
 
-The sandbox needs to be a **writable** Tiled server backed by Zarr or
-HDF5.  Minimal server config:
+`never` skips an already published scan. `if_stale` (the default) skips
+when the reduction parameter hash matches. `always` publishes a fresh
+revision. `session.status(uid)["exists"]` is true only after a revision
+has been completely written. Previous revisions and interrupted attempts
+are retained; readers follow the active revision. Batch upload is not implemented.
 
-```yaml
-# tiled_config.yml (sandbox server)
-trees:
-  - path: /smi-reduced
-    tree: tiled.adapters.zarr:ZarrGroupAdapter
-    args:
-      path: /data/smi-reduced-zarr
-    access_control:
-      access_policy: tiled.access_policies:SimpleAccessPolicy
-      args:
-        access_lists:
-          write: ["smi-operators"]
-          read: ["authenticated"]
-```
+## Verify on historical scans
 
-Run with `tiled serve config tiled_config.yml`.
+From the checkout, `python scripts/validate_processed_upload.py` previews
+the destinations. Add `--apply` to reduce and upload scans **1185420**
+(WAXS only) and **1185487** (SAXS and WAXS), or `--scan 1185420` to
+select just the first one. Each uses its own `smi-tiled-upload-test-<scan>`
+group and a 128 × 36 reduction grid. The check compares the stored datasets
+against the in-memory results, verifies source provenance and inspects access
+tags on the published nodes. It does not replace existing results.
 
-## Authentication
+Both scans passed the workstation round-trip on 2026-12-03. Under each
+test group the path is `<source_uid>/<active_revision>/<product>`:
 
-Set `TILED_API_KEY` in the environment, or pass `api_key=…` when
-constructing the `UploadSession`.  Interactive logins are also
-supported via the Tiled client's `from_uri(uri).login()` flow.
+| Product | Dimensions | Contents |
+| --- | --- | --- |
+| `merged_iq` | `q` | Merged I(q), counts, SAXS and WAXS profiles |
+| `merged_qchi` | `q, chi` | Merged intensity and counts plus their detector components |
+| `per_frame_iq` | `frame, q` | Per-frame I(q) profiles and available frame-indexed scalar fields |
+| `per_frame_qchi/<detector>` | `frame, q, chi` | Intensity and counts; `waxs` for 1185420, `saxs` and `waxs` for 1185487 |
 
-## Roadmap
-
-The skeleton currently has working hash + schema + CLI parsing.  The
-write path needs:
-
-1. Zarr-backed write of each xr.Dataset under the `<uid>` node.
-2. Provenance dict serialization as node metadata (with the
-   reduction_hash and timestamp).
-3. Existence + staleness check before overwrite.
-
-The read path needs the mirror: lookup node, fetch each Dataset, return
-the xr.Dataset directly (no re-typing needed since Tiled handles
-xarray natively).
+Read `active_revision` on the UID node to find the published datasets.
+The revision keys are random identifiers: sorting them does not give publication order.

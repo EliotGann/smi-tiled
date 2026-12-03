@@ -105,8 +105,7 @@ qchi-stacked).
 - `_provenance_dict` now includes the three derived spec hashes when the
   corresponding products are present, and folds them into `reduction_hash`.
 
-The `upload(...)` body is still `NotImplementedError` (no behaviour change to
-how data is written; only the schema and retrieval surface were extended).
+For the implemented writer and storage layout see the [Tiled upload guide](../user-guide/upload.md).
 
 ## Tests added
 

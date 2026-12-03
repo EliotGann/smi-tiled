@@ -1,14 +1,14 @@
 """Tiled write-back for reduced SMI data.
 
 The upload subsystem is optional — install ``smi-tiled[upload]`` to pull
-in ``tiled[client]``, ``httpx``, and ``zarr``.
+in the upload dependencies alongside ``smi-tiled[tiled]``.
 
 Typical use:
 
 >>> from smi_tiled.upload import UploadSession
 >>> session = UploadSession(
-...     tiled_uri="https://tiled-sandbox.nsls2.bnl.gov",
-...     catalog="smi-reduced",
+...     tiled_uri="https://tiled.nsls2.bnl.gov",
+...     catalog="smi/processed",
 ... )
 >>> session.upload(result)            # result: CombinedReductionResult
 >>> iq = session.get_merged_iq(uid)   # later retrieval, no re-compute

@@ -2,9 +2,9 @@
 
 Layout
 ------
-    smi-reduced/
+    smi/processed/
       <proposal_id>/         ← optional top-level grouping
-        <uid>/               ← one node per source scan
+        <uid>/<revision>/    ← selected by the UID node's active_revision
           merged_iq          ← xr.Dataset on (q,)
           merged_qchi        ← xr.Dataset on (q, chi)
           per_frame_iq       ← xr.Dataset on (frame, q)
@@ -62,6 +62,7 @@ def catalog_path_for(uid: str, proposal_id: str | None = None) -> tuple[str, ...
 
     Two-level layout if a proposal_id is supplied; otherwise flat.
     """
-    if proposal_id:
-        return (str(proposal_id), str(uid))
-    return (str(uid),)
+    parts = (str(proposal_id), str(uid)) if proposal_id is not None else (str(uid),)
+    if any(not part or part in (".", "..") or "/" in part for part in parts):
+        raise ValueError("UID and proposal ID must each be a single catalog key")
+    return parts
