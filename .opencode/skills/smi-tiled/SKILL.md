@@ -65,6 +65,13 @@ DEFAULT_CATALOG   = "smi/migration"
 
 ### Streams on a run
 
+For Tiled lookups, prefer one known path, e.g. `root["smi", "migration", uid, "primary"]`.
+If discovery returned the run, pass it to `reduce_smi_combined(uid, run=run)`.
+Do not treat flattened scalar columns as physical child paths. For a detector
+selection use `node.read(slice=...)` or `loadSingleImage(..., indexed=True)`
+followed by `.isel(...).values`. Slicing after a whole-array Dask read can fetch
+much larger server slices. See [the request and transfer measurements](../../../docs/source/reference/scan-loading-performance.md#efficient-tiled-access).
+
 A run typically has:
 - `primary` — per-frame data, including images and per-frame motor positions.
 - `primary.config[<detector>]` — per-detector configuration (one-shot scalars from the bluesky configuration dict).

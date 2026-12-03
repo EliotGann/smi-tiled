@@ -630,15 +630,20 @@ def dezinger(
 
     img = np.asarray(image, dtype=float)
     local_mean = uniform_filter(img, size=kernel_size, mode="reflect")
+    finite = np.isfinite(img)
+    samples = img.ravel() if finite.all() else img[finite]
+    floor = 0.01 * (np.nanstd(samples) if samples.size else 1.0)
+    diff = np.abs(img - local_mean)
+    # The final standard deviation is at least this floor. Avoid the
+    # second filter when no pixel could possibly exceed the threshold.
+    if threshold >= 0 and not np.any(diff > threshold * floor):
+        return np.ones(img.shape, dtype=bool)
     # Local variance via E[X²] - E[X]²
     local_sq = uniform_filter(img * img, size=kernel_size, mode="reflect")
     local_var = np.maximum(local_sq - local_mean**2, 0.0)
     local_std = np.sqrt(local_var)
     # Floor the std to avoid flagging pixels in truly uniform regions
-    global_std = np.nanstd(img[np.isfinite(img)]) if np.any(np.isfinite(img)) else 1.0
-    local_std = np.maximum(local_std, 0.01 * global_std)
-    diff = img - local_mean
-    return ~(np.abs(diff) > threshold * local_std)
+    return ~(diff > threshold * np.maximum(local_std, floor))
 
 
 # ===================================================================
@@ -1624,9 +1629,14 @@ class _SplitBinPlan:
 
         n = max(int(pixel_splitting), 1)
         self.weight = 1.0 / (n * n)
+        self._bin_keys = None
 
         if n == 1:
-            sub_positions = [(q2d, chi2d)]
+            qb, q_ok = _bin_indices(q2d.ravel(), q_edges)
+            cb, c_ok = _bin_indices(chi2d.ravel(), chi_edges)
+            valid = q_ok & c_ok & np.isfinite(q2d.ravel()) & np.isfinite(chi2d.ravel())
+            self._bin_keys = np.where(valid, qb * self.n_chi + cb, self.n_bins)
+            return
         else:
             dq_dr = np.gradient(q2d, axis=0)
             dq_dc = np.gradient(q2d, axis=1)
@@ -1664,6 +1674,13 @@ class _SplitBinPlan:
         dezinger flags).  Invalid pixels are zeroed in the weight vector so
         NaNs never reach the histogram.
         """
+        if self._bin_keys is not None:
+            # Route invalid pixels (including masked NaNs) to a discarded bin.
+            keys = np.where(valid.ravel(), self._bin_keys, self.n_bins)
+            sums = np.bincount(keys, weights=img.ravel(), minlength=self.n_bins + 1)
+            counts = np.bincount(keys, minlength=self.n_bins + 1)
+            shape = (self.n_q, self.n_chi)
+            return sums[:-1].reshape(shape), counts[:-1].reshape(shape).astype(float)
         valid_f = valid.ravel().astype(np.float64)
         wI = np.where(valid.ravel(), img.ravel().astype(np.float64), 0.0)
         I_hist = np.zeros(self.n_bins, dtype=np.float64)
@@ -1877,21 +1894,29 @@ def merge_q_chi_weighted(
     waxs_I = np.asarray(waxs_qchi["intensity"].values, dtype=float)
     waxs_N = np.asarray(waxs_qchi["counts"].values, dtype=float)
 
-    def _regrid_2d(src_q, src_chi, data, target_q, target_chi, fill):
-        """Regrid a 2D (q, chi) array onto a new grid via nearest-neighbor."""
+    def nearest_indices(axis, target):
+        # Nearest on a Cartesian grid is separable. Ask SciPy for indices
+        # once per axis to retain its midpoint and descending-axis behavior.
         from scipy.interpolate import RegularGridInterpolator
-        finite_data = np.where(np.isfinite(data), data, fill)
-        interp = RegularGridInterpolator(
-            (src_q, src_chi), finite_data,
-            method="nearest", bounds_error=False, fill_value=fill,
-        )
-        tq, tc = np.meshgrid(target_q, target_chi, indexing="ij")
-        return interp((tq, tc))
+        indices = RegularGridInterpolator(
+            (axis,), np.arange(len(axis)), method="nearest", bounds_error=False, fill_value=-1,
+        )(target[:, None])
+        return np.where(np.isfinite(indices), indices, -1).astype(np.intp)
 
-    s_I_interp = _regrid_2d(saxs_q, saxs_chi, saxs_I, q_grid, chi_grid, np.nan)
-    s_N_interp = _regrid_2d(saxs_q, saxs_chi, saxs_N, q_grid, chi_grid, 0.0)
-    w_I_interp = _regrid_2d(waxs_q, waxs_chi, waxs_I, q_grid, chi_grid, np.nan)
-    w_N_interp = _regrid_2d(waxs_q, waxs_chi, waxs_N, q_grid, chi_grid, 0.0)
+    def regrid(src_q, src_chi, intensity, counts):
+        qi = nearest_indices(src_q, q_grid)
+        ci = nearest_indices(src_chi, chi_grid)
+        valid = (qi[:, None] >= 0) & (ci >= 0)
+        index = np.ix_(qi, ci)
+        values = intensity[index]
+        weights = counts[index]
+        return (
+            np.where(valid & np.isfinite(values), values, np.nan),
+            np.where(valid & np.isfinite(weights), weights, 0.0),
+        )
+
+    s_I_interp, s_N_interp = regrid(saxs_q, saxs_chi, saxs_I, saxs_N)
+    w_I_interp, w_N_interp = regrid(waxs_q, waxs_chi, waxs_I, waxs_N)
 
     total_N = s_N_interp + w_N_interp
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -2755,6 +2780,8 @@ def reduce_smi_gi(
     from smi_tiled.loader import (
         TiledSMISWAXSLoader,
         _auto_cache_path,
+        _reuse_cached_raw,
+        WAXS_IMAGE_FIELD,
         populate_cache,
         resolve_waxs_geometry,
     )
@@ -2763,6 +2790,7 @@ def reduce_smi_gi(
 
     # Resolve image cache path
     _cache_was_missing = False
+    _cache_target_path = None if image_cache_path == "auto" else image_cache_path
     if image_cache_path == "auto":
         image_cache_path = _auto_cache_path(uid)
         if image_cache_path is None:
@@ -2802,7 +2830,8 @@ def reduce_smi_gi(
 
     # --- Load WAXS images ---
     loader = TiledSMISWAXSLoader(tiled_uri=tiled_uri, catalog=catalog)
-    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path)
+    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path,
+                                      _run=run)
     if waxs_raw is None:
         raise RuntimeError(f"No WAXS data in scan {uid}")
     t_load = _time.perf_counter()
@@ -2811,11 +2840,17 @@ def reduce_smi_gi(
         progress("load", 1, 1)
 
     # Populate disk cache for future runs if data was fetched from tiled
+    t_cache = 0.0
     if populate_disk_cache and _cache_was_missing:
+        _cache_start = _time.perf_counter()
         try:
-            populate_cache(uid, run, include_images=True)
+            path = populate_cache(uid, run, cache_path=_cache_target_path,
+                                  image_data={WAXS_IMAGE_FIELD: waxs_raw.data})
+            waxs_raw = _reuse_cached_raw(waxs_raw, path, WAXS_IMAGE_FIELD)
         except Exception:
-            pass  # cache write is best-effort
+            import logging
+            logging.getLogger(__name__).exception("Could not populate image cache")
+        t_cache = _time.perf_counter() - _cache_start
 
     # --- Mask ---
     # waxs_mask (new, accepts dict) wins over waxs_mask_path (legacy)
@@ -2873,6 +2908,7 @@ def reduce_smi_gi(
         timing={
             "total": t_done - t0,
             "tiled_load": t_load - t0,
+            "cache_populate": t_cache,
             "integrate": t_done - t_int,
         },
     )
@@ -3028,11 +3064,11 @@ def integrate_saxs(
     wavelength_m = float(attrs["wavelength"]) * 1e-10
     wavelength_nm = wavelength_m * 1e9
 
-    # Lazy image source.  ``saxs_raw.data`` may be a dask array (streamed from
-    # tiled, or a chunk-backed HDF5 cache) or a plain ndarray.  We pull frames
+    # Keep the variable lazy until after slicing (accessing .data up front can
+    # materialize the whole indexed Tiled backend). We pull frames
     # in blocks via ``_load_block`` so the full stack (~16 GB at 800 frames) is
     # never materialized at once — peak raw memory is one block.
-    _img_src = saxs_raw.data
+    _img_src = saxs_raw.variable
     _is_2d = saxs_raw.ndim == 2
     if _is_2d:
         n_frames = 1
@@ -3338,7 +3374,7 @@ def integrate_waxs(
 
     # Lazy image source (dask array or ndarray); frames are pulled in blocks so
     # the full stack is never materialized at once.
-    _img_src = waxs_raw.data
+    _img_src = waxs_raw.variable
     _is_2d = waxs_raw.ndim == 2
     n_frames = 1 if _is_2d else int(waxs_raw.shape[0])
 
@@ -3361,9 +3397,8 @@ def integrate_waxs(
         dtype=float,
     )
 
-    # Rotated shape from frame 0 only (no full materialization).
-    img_0_rot, _ = rotate_image_and_mask(_load_block(0, 1)[0], k=cal.rotation_k)
-    rot_shape = img_0_rot.shape
+    raw_shape = waxs_raw.shape[-2:]
+    rot_shape = raw_shape[::-1] if cal.rotation_k % 2 else raw_shape
 
     def build_detector_for_angle(theta_deg: float, wavelength_nm: float | None = None):
         bc = cal.beam_center_at_angle(float(theta_deg))
@@ -3395,20 +3430,7 @@ def integrate_waxs(
     _HC_EV_NM = 1239.84198  # eV·nm
     wavelength_per_frame_nm = _HC_EV_NM / energy_per_frame_ev
 
-    for fi, theta_val in enumerate(arc_angles):
-        theta_f = float(theta_val)
-        wl_nm = float(wavelength_per_frame_nm[fi])
-        # Cache key includes both arc angle and wavelength
-        key = (round(theta_f, 6), round(wl_nm, 8))
-        if key in _geo_cache:
-            # Still need q-range info even from cached entries
-            qabs_px = _geo_cache[key][0]
-            chi_px = _geo_cache[key][3]
-            finite = np.isfinite(qabs_px) & np.isfinite(chi_px)
-            if finite.any():
-                _all_q_min.append(float(np.nanmin(qabs_px[finite])))
-                _all_q_max.append(float(np.nanmax(qabs_px[finite])))
-            continue
+    def geometry_for_frame(theta_f, wl_nm):
         det = build_detector_for_angle(theta_f, wavelength_nm=wl_nm)
         qds = det.qmap(theta_f)
         qx_px = cal.q_horizontal_sign * np.asarray(qds["qx"].values, dtype=float)
@@ -3423,8 +3445,18 @@ def integrate_waxs(
         qx_px += qx_shift_nm
         qy_px += qy_shift_nm
         chi_px = np.rad2deg(np.arctan2(qx_px, qy_px))
-        _geo_cache[key] = (qabs_px, qx_px, qy_px, chi_px, sa_px)
+        return qabs_px, qx_px, qy_px, chi_px, sa_px
 
+    for fi, theta_val in enumerate(arc_angles):
+        theta_f = float(theta_val)
+        wl_nm = float(wavelength_per_frame_nm[fi])
+        key = (round(theta_f, 6), round(wl_nm, 8))
+        geo = _geo_cache.get(key)
+        if geo is None:
+            geo = geometry_for_frame(theta_f, wl_nm)
+            if cache_geometry:
+                _geo_cache[key] = geo
+        qabs_px, _, _, chi_px, _ = geo
         finite = np.isfinite(qabs_px) & np.isfinite(chi_px)
         if finite.any():
             _all_q_min.append(float(np.nanmin(qabs_px[finite])))
@@ -3525,7 +3557,10 @@ def integrate_waxs(
                     mask_rot = np.fliplr(mask_rot)
 
             geo_key = (round(theta_f, 6), round(wl_nm, 8))
-            qabs_px, qx_px, qy_px, chi_px, sa_px = _geo_cache[geo_key]
+            geo = _geo_cache.get(geo_key)
+            if geo is None:
+                geo = geometry_for_frame(theta_f, wl_nm)
+            qabs_px, qx_px, qy_px, chi_px, sa_px = geo
 
             if solid_angle_correction:
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -3553,7 +3588,8 @@ def integrate_waxs(
             if plan is None:
                 plan = _SplitBinPlan(qabs_px, chi_px, q_edges, chi_edges,
                                      pixel_splitting=pixel_splitting)
-                _bin_plans[geo_key] = plan
+                if cache_geometry:
+                    _bin_plans[geo_key] = plan
             _t_waxs_plan += _time.perf_counter() - _tp
 
             _th = _time.perf_counter()
@@ -3666,6 +3702,7 @@ def reduce_smi_combined(
     virtual_axes: "Any | None" = None,
     line_cuts: "Sequence[Any] | None" = None,
     peak_fits: "Sequence[Any] | None" = None,
+    run: Any | None = None,
 ) -> CombinedReductionResult:
     """
     Full SAXS + WAXS reduction pipeline.
@@ -3678,6 +3715,9 @@ def reduce_smi_combined(
         Tiled connection parameters.
     n_q, n_chi : int
         Output grid dimensions.
+    run : optional
+        Already selected Tiled run with this start UID. Reuse the object
+        returned by scan discovery to avoid another catalog lookup.
     solid_angle_correction : bool
         Apply solid-angle correction to intensities.
     saxs_mask, waxs_mask : str, Path, dict, or None
@@ -3786,6 +3826,9 @@ def reduce_smi_combined(
     from smi_tiled.loader import (
         TiledSMISWAXSLoader,
         _auto_cache_path,
+        _reuse_cached_raw,
+        SAXS_IMAGE_FIELD,
+        WAXS_IMAGE_FIELD,
         clear_baseline_cache,
         infer_detectors_and_steps,
         populate_cache,
@@ -3809,7 +3852,6 @@ def reduce_smi_combined(
 
     def _progress_wrap(stage: str, current: int, total: int) -> None:
         """Relay per-stage progress with an overall offset."""
-        nonlocal _progress_offset
         if _progress_user is None:
             return
         _progress_user(stage, _progress_offset + current, _progress_total)
@@ -3832,6 +3874,7 @@ def reduce_smi_combined(
 
     # Resolve image cache path
     _cache_was_missing = False
+    _cache_target_path = None if image_cache_path == "auto" else image_cache_path
     if image_cache_path == "auto":
         image_cache_path = _auto_cache_path(uid)
         if image_cache_path is None:
@@ -3844,8 +3887,14 @@ def reduce_smi_combined(
 
     # Load raw data — reuse a single loader (and its tiled session) for
     # everything so we don't call from_uri / authenticate twice.
+    from smi_tiled.loader import _ReductionRun
     loader = TiledSMISWAXSLoader(tiled_uri=tiled_uri, catalog=catalog)
-    run = loader._get_run(uid)
+    if run is None:
+        run = loader._get_run(uid)
+    elif run.metadata.get('start', {}).get('uid') != uid:
+        raise ValueError('The selected run does not match uid')
+    if run.metadata.get('stop'):
+        run = _ReductionRun(run)
 
     # Avoid run["primary"].read() — that pulls every variable in the primary
     # stream including the multi-frame detector arrays, which can trigger
@@ -3853,8 +3902,10 @@ def reduce_smi_combined(
     # introspects the tiled containers directly.
     scan_info = infer_detectors_and_steps(run, None, cache_path=image_cache_path)
 
-    saxs_raw = loader.loadSingleImage(uid, detector="saxs", image_cache_path=image_cache_path)
-    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path)
+    saxs_raw = loader.loadSingleImage(uid, detector="saxs", image_cache_path=image_cache_path,
+                                      _run=run, indexed=True)
+    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path,
+                                      _run=run, indexed=True)
     has_saxs = saxs_raw is not None
     has_waxs = waxs_raw is not None
     t_load = _time.perf_counter()
@@ -3905,14 +3956,27 @@ def reduce_smi_combined(
     waxs_qchi_store = str(_store_dir / "waxs_qchi.zarr") if _store_dir is not None else None
 
     # Populate disk cache for future runs if data was fetched from tiled
+    t_cache = 0.0
     if populate_disk_cache and _cache_was_missing:
         _t_debug = _time.perf_counter()
         try:
-            populate_cache(uid, run, include_images=True)
+            sources = {}
+            if has_saxs:
+                sources[SAXS_IMAGE_FIELD] = saxs_raw.variable
+            if has_waxs:
+                sources[WAXS_IMAGE_FIELD] = waxs_raw.variable
+            path = populate_cache(uid, run, cache_path=_cache_target_path,
+                                  image_data=sources)
+            if has_saxs:
+                saxs_raw = _reuse_cached_raw(saxs_raw, path, SAXS_IMAGE_FIELD)
+            if has_waxs:
+                waxs_raw = _reuse_cached_raw(waxs_raw, path, WAXS_IMAGE_FIELD)
         except Exception:
-            pass  # cache write is best-effort
+            import logging
+            logging.getLogger(__name__).exception("Could not populate image cache")
+        t_cache = _time.perf_counter() - _t_debug
         print(f"[mask_setup] populate_cache (write): "
-              f"{_time.perf_counter() - _t_debug:.3f}s")
+              f"{t_cache:.3f}s")
 
     # -- SAXS branch --
     saxs_result: dict[str, Any] | None = None
@@ -3926,7 +3990,10 @@ def reduce_smi_combined(
             _saxs_geo_kw["beam_delta_col_px"] = saxs_beam_delta_px[1]
         if saxs_distance_delta_mm is not None:
             _saxs_geo_kw["distance_delta_mm"] = saxs_distance_delta_mm
-        saxs_geo = resolve_saxs_geometry(run, **_saxs_geo_kw)
+        saxs_geo = (getattr(loader, "_loaded_geometry", {}).get((uid, "saxs"))
+                    if not _saxs_geo_kw else None)
+        if saxs_geo is None:
+            saxs_geo = resolve_saxs_geometry(run, **_saxs_geo_kw)
         print(f"[mask_setup] resolve_saxs_geometry: "
               f"{_time.perf_counter() - _t_debug:.3f}s")
 
@@ -4010,7 +4077,10 @@ def reduce_smi_combined(
         if waxs_beam_delta_px is not None:
             _waxs_geo_kw["beam_delta_row_px"] = waxs_beam_delta_px[0]
             _waxs_geo_kw["beam_delta_col_px"] = waxs_beam_delta_px[1]
-        waxs_geo = resolve_waxs_geometry(run, **_waxs_geo_kw)
+        waxs_geo = (getattr(loader, "_loaded_geometry", {}).get((uid, "waxs"))
+                    if not _waxs_geo_kw else None)
+        if waxs_geo is None:
+            waxs_geo = resolve_waxs_geometry(run, **_waxs_geo_kw)
         print(f"[mask_setup] resolve_waxs_geometry: "
               f"{_time.perf_counter() - _t_debug:.3f}s")
 
@@ -4130,7 +4200,10 @@ def reduce_smi_combined(
     timing = {
         "total": t_merge_end - t0,
         "tiled_load": t_load - t0,
-        "mask_setup": t_mask - t_load,
+        "cache_populate": t_cache,
+        "mask_setup": (t_mask - t_load - t_cache
+                       - (t_saxs_end - t_saxs_start)
+                       - (t_waxs_end - t_waxs_start)),
         "saxs_integrate": t_saxs_end - t_saxs_start,
         "waxs_integrate": t_waxs_end - t_waxs_start,
         "merge": t_merge_end - t_merge_start,

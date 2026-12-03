@@ -30,6 +30,8 @@ import time
 
 import numpy as np
 import xarray as xr
+from xarray.backends import BackendArray
+from xarray.core import indexing
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +45,11 @@ _TARGET_FILE_NAME_CACHE: dict[str, list[dict[str, float]] | None] = {}  # keyed 
 # to a numpy index array when scalars must be re-sorted to align with the
 # (chronological) image stack.  See _primary_seq_sort_indices().
 _PRIMARY_SEQ_SORT_CACHE: dict[str, np.ndarray | None] = {}
+# The bulk primary table and field listing are populated by scan inference and
+# reused throughout a reduction.  Do not cache detector arrays here.
+_PRIMARY_TABLE_CACHE: dict[str, Any] = {}
+_PRIMARY_FIELD_NAMES_CACHE: dict[str, frozenset[str]] = {}
+_PRIMARY_COMPOSITE_FIELDS_CACHE: set[str] = set()
 
 
 def clear_baseline_cache() -> None:
@@ -51,6 +58,9 @@ def clear_baseline_cache() -> None:
     _BASELINE_COLUMNS_CACHE.clear()
     _TARGET_FILE_NAME_CACHE.clear()
     _PRIMARY_SEQ_SORT_CACHE.clear()
+    _PRIMARY_TABLE_CACHE.clear()
+    _PRIMARY_FIELD_NAMES_CACHE.clear()
+    _PRIMARY_COMPOSITE_FIELDS_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +268,18 @@ def _cache_dir() -> Path:
     return p
 
 
+def _cached_images_complete(handle, field: str) -> bool:
+    """Reject browser caches whose allocated stack is only partially filled."""
+    key = f"images/{field}"
+    if key not in handle:
+        return False
+    marker = f"images_filled/{field}"
+    if marker not in handle:
+        return True  # Legacy caches were written as complete stacks.
+    filled = np.asarray(handle[marker])
+    return filled.shape == (handle[key].shape[0],) and bool(np.all(filled == 1))
+
+
 def _read_cached_images(cache_path: str | Path, field: str) -> np.ndarray | None:
     """Read an image stack from the disk cache.
 
@@ -278,7 +300,7 @@ def _read_cached_images(cache_path: str | Path, field: str) -> np.ndarray | None
     try:
         with h5py.File(cache_path, "r") as f:
             key = f"images/{field}"
-            if key not in f:
+            if not _cached_images_complete(f, field):
                 return None
             return f[key][...]
     except Exception:
@@ -290,8 +312,8 @@ def _read_cached_images_lazy(cache_path: str | Path, field: str):
 
     Returns a dask array backed by the on-disk HDF5 dataset (chunked
     ``IMAGE_BLOCK_FRAMES`` frames at a time) so a consumer can pull blocks
-    without materializing the whole stack in RAM.  The HDF5 file is held open
-    by the returned array's task graph for as long as the array is alive.
+    without materializing the whole stack in RAM. Each block opens and closes
+    the HDF5 file, allowing callers to write reduction results to the same file.
     Returns ``None`` if dask/h5py are unavailable or the field is absent
     (callers fall back to the eager :func:`_read_cached_images`).
     """
@@ -305,16 +327,81 @@ def _read_cached_images_lazy(cache_path: str | Path, field: str):
     if not cache_path.exists():
         return None
     try:
-        f = h5py.File(cache_path, "r")  # intentionally left open (lazy reads)
-        key = f"images/{field}"
-        if key not in f:
-            f.close()
-            return None
-        dset = f[key]
-        chunks = (IMAGE_BLOCK_FRAMES,) + dset.shape[1:]
-        return da.from_array(dset, chunks=chunks)
+        with h5py.File(cache_path, "r") as f:
+            if not _cached_images_complete(f, field):
+                return None
+            dset = f[f"images/{field}"]
+            source = _CachedImageSource(cache_path, field, dset.shape, dset.dtype)
+        chunks = (IMAGE_BLOCK_FRAMES,) + source.shape[1:]
+        return da.from_array(source, chunks=chunks, fancy=False)
     except Exception:
         return None
+
+
+class _CachedImageSource:
+    """Dask-compatible HDF5 source with no long-lived open file handle."""
+
+    def __init__(self, path, field, shape, dtype):
+        self.path = Path(path)
+        self.field = field
+        self.shape = tuple(shape)
+        self.ndim = len(self.shape)
+        self.dtype = np.dtype(dtype)
+
+    def __getitem__(self, index):
+        import h5py
+        with h5py.File(self.path, "r") as f:
+            return f[f"images/{self.field}"][index]
+
+
+def _reuse_cached_raw(raw: xr.DataArray, cache_path: str | Path, field: str) -> xr.DataArray:
+    """Use a complete just-written cache without changing coordinates or attrs."""
+    images = _read_cached_images_lazy(cache_path, field)
+    if images is None:
+        return raw
+    if raw.ndim == 2 and images.ndim == 3 and images.shape[0] == 1:
+        images = images[0]
+    if images.shape != raw.shape:
+        return raw
+    return raw.copy(data=images)
+
+
+class _IndexedDetector(BackendArray):
+    """Keep the consumer's frame slice intact until Tiled receives the read."""
+
+    def __init__(self, node):
+        self.node = node
+        self.has_exposures = len(node.shape) == 4
+        self.shape = (node.shape[0], *node.shape[-2:])
+        self.dtype = np.dtype(node.dtype)
+        if self.has_exposures and self.dtype.kind in 'biu':
+            self.dtype = np.dtype(float)  # nanmean of integer exposures
+
+    def __getitem__(self, key):
+        return indexing.explicit_indexing_adapter(
+            key, self.shape, indexing.IndexingSupport.BASIC, self._read
+        )
+
+    def _read(self, key):
+        if self.has_exposures:
+            key = (key[0], slice(None), *key[1:])
+        pixels = self.node.read(slice=key)
+        if self.has_exposures:
+            pixels = np.nanmean(pixels, axis=int(isinstance(key[0], slice)))
+        return np.asarray(pixels)
+
+
+def _indexed_image_stack(run, field):
+    # Older layouts/test clients may only support read() without a slice.
+    try:
+        from tiled.client.array import DaskArrayClient
+    except ImportError:
+        return None
+    node = _get_primary_field_node(run, field)
+    if not isinstance(node, DaskArrayClient) or len(node.shape) not in (3, 4):
+        return None
+    backend = _IndexedDetector(node)
+    return xr.Variable(('frame', 'y', 'x'), indexing.LazilyIndexedArray(backend), fastpath=True)
 
 
 def _read_primary_field_lazy(dask_run: Any, field: str):
@@ -425,6 +512,7 @@ def populate_cache(
     run: Any,
     cache_path: str | Path | None = None,
     include_images: bool = True,
+    image_data: dict[str, Any] | None = None,
 ) -> Path:
     """Populate the HDF5 disk cache for a run from tiled data.
 
@@ -446,6 +534,10 @@ def populate_cache(
     include_images : bool
         If True (default), also cache raw detector image stacks.  Set to
         False if you only want scalar metadata cached (much faster).
+    image_data : dict, optional
+        Already-opened detector arrays keyed by field name. When supplied,
+        stream them in small blocks instead of fetching the stacks a second
+        time. Only fields present in the mapping are written.
 
     Returns
     -------
@@ -513,6 +605,16 @@ def populate_cache(
             for field in (SAXS_IMAGE_FIELD, WAXS_IMAGE_FIELD):
                 if field in images_grp:
                     continue  # already cached
+                if image_data is not None:
+                    source = image_data.get(field)
+                    if source is not None:
+                        try:
+                            _write_image_source(images_grp, field, source)
+                        except Exception:
+                            import logging
+                            logging.getLogger(__name__).exception(
+                                "Could not cache detector field %s", field)
+                    continue
                 if _has_primary_field(run, field):
                     try:
                         arr = _read_primary_field(run, field)
@@ -532,6 +634,38 @@ def populate_cache(
     return cache_path
 
 
+def _write_image_source(group: Any, field: str, source: Any) -> None:
+    """Write a detector stack in bounded blocks, publishing only when complete."""
+    from uuid import uuid4
+
+    if source.ndim == 2:
+        if isinstance(source, xr.Variable):
+            source = source.set_dims(('frame', *source.dims))
+        else:
+            source = source[np.newaxis, :, :]
+    if source.ndim != 3:
+        raise ValueError(f"Expected a 2-D or 3-D image source, got {source.ndim}-D")
+    shape = tuple(int(v) for v in source.shape)
+    temp = f"__incomplete_{uuid4().hex}"
+    try:
+        ds = group.create_dataset(temp, shape=shape, dtype=source.dtype,
+                                  chunks=(1,) + shape[1:], compression="gzip",
+                                  compression_opts=2)
+        # A small block bounds memory and avoids issuing all frame requests at
+        # once. Pause between lazy network-backed blocks on shared services.
+        block_size = 4
+        for start in range(0, shape[0], block_size):
+            if start and hasattr(source, "compute"):
+                time.sleep(0.1)
+            stop = min(start + block_size, shape[0])
+            ds[start:stop] = np.asarray(source[start:stop])
+        group.move(temp, field)
+    except Exception:
+        if temp in group:
+            del group[temp]
+        raise
+
+
 def _get_primary_scalar_fields(run: Any) -> dict[str, np.ndarray]:
     """Read all non-image scalar fields from primary into a dict.
 
@@ -541,6 +675,14 @@ def _get_primary_scalar_fields(run: Any) -> dict[str, np.ndarray]:
     """
     results: dict[str, np.ndarray] = {}
     _IMAGE_FIELDS = {SAXS_IMAGE_FIELD, WAXS_IMAGE_FIELD}
+
+    table = _PRIMARY_TABLE_CACHE.get(_run_uid(run))
+    if table is not None:
+        for name in table.columns:
+            arr = np.asarray(table[name])
+            if arr.ndim <= 1 and arr.dtype.kind in ("f", "i", "u"):
+                results[str(name)] = arr.ravel()
+        return results
 
     try:
         primary = run["primary"]
@@ -567,6 +709,16 @@ def _get_primary_scalar_fields(run: Any) -> dict[str, np.ndarray]:
             continue
         try:
             node = field_container[name]
+            # Inspect structure before reading: camera images are not limited
+            # to the two Pilatus field names.
+            shape = getattr(node, "shape", None)
+            if shape is None:
+                try:
+                    shape = node.structure().shape
+                except (AttributeError, TypeError):
+                    shape = None
+            if shape is None or len(shape) > 1:
+                continue
             raw = node.read() if hasattr(node, "read") else node[...]
             arr = np.asarray(raw)
             # Only cache numeric 1-D arrays (scalars per frame)
@@ -622,6 +774,21 @@ def _run_uid(run: Any) -> str:
         return str(id(run))
 
 
+class _ReductionRun:
+    """Share stream and detector handles for one completed-run reduction only."""
+
+    def __init__(self, run):
+        self.run = run
+        self.metadata = run.metadata
+        self.streams = {}
+        self.detectors = {}
+
+    def __getitem__(self, name):
+        if name not in self.streams:
+            self.streams[name] = self.run[name]
+        return self.streams[name]
+
+
 def _primary_seq_sort_indices(run: Any) -> np.ndarray | None:
     """Return argsort indices that reorder primary scalars to chronological order.
 
@@ -642,8 +809,12 @@ def _primary_seq_sort_indices(run: Any) -> np.ndarray | None:
 
     seq_arr: np.ndarray | None = None
     try:
-        node = _get_primary_field_node(run, "seq_num")
-        raw = node.read() if hasattr(node, "read") else node[...]
+        table = _PRIMARY_TABLE_CACHE.get(rid)
+        if table is not None and "seq_num" in table:
+            raw = table["seq_num"]
+        else:
+            node = _get_primary_field_node(run, "seq_num")
+            raw = node.read() if hasattr(node, "read") else node[...]
         seq_arr = np.asarray(raw).astype(np.int64).ravel()
     except Exception:
         seq_arr = None
@@ -782,8 +953,12 @@ def _primary_scalar(run: Any, field: str) -> Any:
     if not _has_primary_field(run, field):
         return None
     try:
-        node = _get_primary_field_node(run, field)
-        values = node.read() if hasattr(node, "read") else node[...]
+        table = _PRIMARY_TABLE_CACHE.get(_run_uid(run))
+        if table is not None and field in table:
+            values = table[field]
+        else:
+            node = _get_primary_field_node(run, field)
+            values = node.read() if hasattr(node, "read") else node[...]
         arr = np.asarray(values, dtype=float)
         # If all values are the same, sort doesn't matter — just return one
         if arr.size > 0 and np.all(arr == arr[0]):
@@ -835,6 +1010,10 @@ def _read_first_scalar(
 
 def _has_primary_internal_field(run: Any, field: str) -> bool:
     """Return True if the given field exists in primary/internal."""
+    rid = _run_uid(run)
+    if (rid in _PRIMARY_COMPOSITE_FIELDS_CACHE
+            and field not in _PRIMARY_FIELD_NAMES_CACHE[rid]):
+        return False
     try:
         internal = run["primary"]["internal"]
         return field in list(internal)
@@ -886,6 +1065,13 @@ def _read_target_file_name_raw(
         raw = _read_cached_primary_field(cache_path, "target_file_name")
         if raw is not None and getattr(raw, "size", 0) == 0:
             raw = None
+    if raw is None:
+        table = _PRIMARY_TABLE_CACHE.get(_run_uid(run))
+        if table is not None and "target_file_name" in table:
+            raw = np.asarray(table["target_file_name"])
+        elif (_run_uid(run) in _PRIMARY_COMPOSITE_FIELDS_CACHE
+              and "target_file_name" not in _PRIMARY_FIELD_NAMES_CACHE[_run_uid(run)]):
+            return None
     # The scalar columns live in different places across tiled layouts:
     #   - ``primary['internal']`` (handled by _read_primary_internal_array)
     #   - ``primary.base['internal']`` (newer bluesky-tiled migration catalog)
@@ -1482,6 +1668,8 @@ def _get_primary_field_node(run: Any, field: str) -> Any:
     in the primary stream over the network.  Tries the common bluesky/tiled
     layouts (``primary/data/<field>`` then ``primary/<field>``).
     """
+    if isinstance(run, _ReductionRun) and field in run.detectors:
+        return run.detectors[field]
     primary = run["primary"]
     # Modern bluesky-tiled layout: primary -> data -> <field>
     try:
@@ -1772,11 +1960,15 @@ def _has_primary_field(run: Any, field: str) -> bool:
     Uses tiled container introspection to avoid downloading the entire
     primary stream just to check for a field's presence.
     """
+    names = _PRIMARY_FIELD_NAMES_CACHE.get(_run_uid(run))
+    if names is not None:
+        return field in names
     try:
         primary = run["primary"]
     except Exception:
         return False
     # Try modern bluesky-tiled layout first: primary/data/<field>
+    data_node = None
     try:
         data_node = primary["data"]
         if field in list(data_node):
@@ -1785,7 +1977,19 @@ def _has_primary_field(run: Any, field: str) -> bool:
         pass
     # Fallback: field directly under primary
     try:
-        return field in list(primary)
+        names = frozenset(map(str, list(primary)))
+        # A flat CompositeClient's listing covers both array fields and its
+        # internal-table columns. Never infer absence from a partial HDF5
+        # cache or from a nested/non-composite layout.
+        if data_node is None:
+            try:
+                from tiled.client.composite import CompositeClient
+                if isinstance(primary, CompositeClient):
+                    _PRIMARY_FIELD_NAMES_CACHE[_run_uid(run)] = names
+                    _PRIMARY_COMPOSITE_FIELDS_CACHE.add(_run_uid(run))
+            except ImportError:
+                pass
+        return field in names
     except Exception:
         pass
     # Last-resort: full read (slow but correct)
@@ -1823,8 +2027,12 @@ def _read_scan_axis(run: Any, field: str, cache_path: str | Path | None = None) 
     # 1. Primary stream data fields (per-frame varying values)
     if _has_primary_field(run, field):
         try:
-            node = _get_primary_field_node(run, field)
-            values = node.read() if hasattr(node, "read") else node[...]
+            table = _PRIMARY_TABLE_CACHE.get(_run_uid(run))
+            if table is not None and field in table:
+                values = table[field]
+            else:
+                node = _get_primary_field_node(run, field)
+                values = node.read() if hasattr(node, "read") else node[...]
             arr = np.asarray(values, dtype=float)
             # Reorder to chronological seq_num order so the array aligns
             # with the (chronological) image stack.  No-op when the table
@@ -1904,6 +2112,8 @@ def load_saxs_raw(
     dask_run: Any | None = None,
     incident_angle_deg: float | None = None,
     theta_offset: float = 0.0,
+    _dask_run_factory=None,
+    indexed: bool = False,
 ) -> xr.DataArray:
     """
     Load SAXS (Pilatus 2M) raw images from a tiled run as an xr.DataArray.
@@ -1929,6 +2139,11 @@ def load_saxs_raw(
             images = _read_cached_images(image_cache_path, SAXS_IMAGE_FIELD)
     if images is None:
         _src = "tiled"
+        if indexed:
+            images = _indexed_image_stack(run, SAXS_IMAGE_FIELD)
+    if images is None:
+        if dask_run is None and _dask_run_factory is not None:
+            dask_run = _dask_run_factory()
         if dask_run is not None:
             images = _read_primary_field_lazy(dask_run, SAXS_IMAGE_FIELD)
         if images is None:
@@ -1942,7 +2157,7 @@ def load_saxs_raw(
     # Squeeze + flatten leading dims up front so n_frames is known before the
     # (per-frame) incident-angle resolution below.
     # (e.g. (120, 1, 619, 1475) -> (120, 619, 1475))
-    images = np.squeeze(images)
+    images = images.squeeze() if isinstance(images, xr.Variable) else np.squeeze(images)
     is_single_2d = images.ndim == 2
     if not is_single_2d:
         # Flatten leading dimensions into frames; last two are (pix_y, pix_x)
@@ -2052,6 +2267,8 @@ def load_waxs_raw(
     dask_run: Any | None = None,
     incident_angle_deg: float | None = None,
     theta_offset: float = 0.0,
+    _dask_run_factory=None,
+    indexed: bool = False,
 ) -> xr.DataArray:
     """
     Load WAXS (900KW) raw images from a tiled run as an xr.DataArray.
@@ -2091,6 +2308,11 @@ def load_waxs_raw(
             images = _read_cached_images(image_cache_path, WAXS_IMAGE_FIELD)
     if images is None:
         _src = "tiled"
+        if indexed:
+            images = _indexed_image_stack(run, WAXS_IMAGE_FIELD)
+    if images is None:
+        if dask_run is None and _dask_run_factory is not None:
+            dask_run = _dask_run_factory()
         if dask_run is not None:
             images = _read_primary_field_lazy(dask_run, WAXS_IMAGE_FIELD)
         if images is None:
@@ -2106,9 +2328,10 @@ def load_waxs_raw(
     energy_per_frame_ev = _read_scan_axis(run, "energy_energy", cache_path=image_cache_path)
 
     # Squeeze singleton dimensions (e.g. (120, 1, 619, 1475) -> (120, 619, 1475))
-    images = np.squeeze(images)
-    if images.ndim == 2:
-        images = images[np.newaxis, :, :]
+    if not isinstance(images, xr.Variable):
+        images = np.squeeze(images)
+        if images.ndim == 2:
+            images = images[np.newaxis, :, :]
     # Flatten leading dimensions into frames; last two are always (pix_y, pix_x)
     if images.ndim > 3:
         orig_shape = images.shape
@@ -2409,7 +2632,19 @@ def infer_detectors_and_steps(
 
         # Modern bluesky-tiled layout: primary -> data -> <field>
         data_node = None
-        if primary_node is not None:
+        # A Tiled composite exposes physical arrays and flattened table
+        # columns. Discover parts once instead of rebuilding its flat mapping
+        # on each __getitem__, __len__ and __contains__.
+        parts = None
+        if isinstance(run, _ReductionRun):
+            from tiled.client.composite import CompositeClient
+            if isinstance(primary_node, CompositeClient):
+                # Materialize only the metadata listing, never child.read().
+                parts = dict(primary_node.base.items())
+                run.detectors.update({name: node for name, node in parts.items()
+                                      if name in (SAXS_IMAGE_FIELD, WAXS_IMAGE_FIELD)
+                                      and node.structure_family == 'array'})
+        if primary_node is not None and parts is None:
             try:
                 data_node = primary_node["data"]
             except Exception:
@@ -2419,7 +2654,20 @@ def infer_detectors_and_steps(
         vars_all: list[str] = []
         if field_container is not None:
             try:
-                vars_all = sorted(map(str, list(field_container)))
+                if parts is None:
+                    vars_all = sorted(map(str, list(field_container)))
+                else:
+                    names = set()
+                    for name, node in parts.items():
+                        if node.structure_family == 'table':
+                            names.update(node.structure().columns)
+                        else:
+                            names.add(name)
+                    vars_all = sorted(names)
+                # The nested data layout may have additional fields on the
+                # primary container; its data listing is not authoritative.
+                if data_node is None:
+                    _PRIMARY_FIELD_NAMES_CACHE[_run_uid(run)] = frozenset(vars_all)
             except Exception:
                 vars_all = []
         print(f"[infer_detectors_and_steps] list fields ({len(vars_all)}): "
@@ -2438,18 +2686,6 @@ def infer_detectors_and_steps(
                     shape = ()
             return tuple(int(s) for s in shape) if shape else ()
 
-        # Determine n_frames from the first array-like field with a
-        # leading dimension.  Avoids reading detector data.
-        _t_ids = time.perf_counter()
-        n_frames = 0
-        for name in vars_all:
-            shp = _shape_of(name)
-            if shp:
-                n_frames = int(shp[0])
-                break
-        print(f"[infer_detectors_and_steps] n_frames detection: "
-              f"{time.perf_counter() - _t_ids:.3f}s")
-
         _t_ids = time.perf_counter()
         _n_shape_checks = 0
         _n_reads = 0
@@ -2464,7 +2700,7 @@ def infer_detectors_and_steps(
         try:
             base = getattr(_bulk_node, "base", None)
             if base is not None:
-                for _key, _child in base.items():
+                for _key, _child in (parts.items() if parts is not None else base.items()):
                     if type(_child).__name__ == "DataFrameClient":
                         _bulk_df = _child.read()
                         break
@@ -2472,6 +2708,20 @@ def infer_detectors_and_steps(
             _bulk_df = None
 
         if _bulk_df is not None:
+            # Only reuse the table for the flat composite layout. In the
+            # nested layout a same-named data field can take precedence over a
+            # column in the internal table.
+            if data_node is None:
+                _PRIMARY_TABLE_CACHE[_run_uid(run)] = _bulk_df
+                # CompositeClient flattens every internal-table column into
+                # its field listing, so absent columns need no further probes.
+                try:
+                    from tiled.client.composite import CompositeClient
+                    if (isinstance(primary_node, CompositeClient)
+                            and _run_uid(run) in _PRIMARY_FIELD_NAMES_CACHE):
+                        _PRIMARY_COMPOSITE_FIELDS_CACHE.add(_run_uid(run))
+                except ImportError:
+                    pass
             # We got all scalars in one request — extract step candidates.
             # Note: vars_all retains the full field list (incl. detector fields)
             # from the container listing above; _bulk_df only has scalar columns.
@@ -2510,6 +2760,12 @@ def infer_detectors_and_steps(
                   f"{time.perf_counter() - _t_ids:.3f}s")
         else:
             # Fallback: per-field reads (parallelized)
+            n_frames = 0
+            for name in vars_all:
+                shp = _shape_of(name)
+                if shp:
+                    n_frames = int(shp[0])
+                    break
             _read_names: list[str] = []
             for name in vars_all:
                 shp = _shape_of(name)
@@ -2644,6 +2900,7 @@ class TiledSMISWAXSLoader:
         self._root_client = None
         self._catalog_client = None
         self._dask_catalog_client = None
+        self._loaded_geometry: dict[tuple[str, str], Any] = {}
 
     # ------------------------------------------------------------------
     # Authentication helpers
@@ -2685,19 +2942,16 @@ class TiledSMISWAXSLoader:
 
     def _get_catalog(self) -> Any:
         if self._catalog_client is None:
-            # Walk the slash-separated catalog path from the root client so
-            # the same authenticated session is reused for both login and
-            # data access.
-            node = self._get_root_client()
-            for part in self.catalog.split("/"):
-                if not part:
-                    continue
-                node = node[part]
-            self._catalog_client = node
+            root = self._get_root_client()
+            path = self.catalog.strip('/')
+            self._catalog_client = root[path] if path else root
         return self._catalog_client
 
     def _get_run(self, uid: str) -> Any:
-        return self._get_catalog()[uid]
+        if self._catalog_client is not None:
+            return self._catalog_client[uid]
+        path = self.catalog.strip('/')
+        return self._get_root_client()[f'{path}/{uid}' if path else uid]
 
     def _get_dask_run(self, uid: str) -> Any | None:
         """Return *uid*'s run via a tiled client using dask structure clients.
@@ -2709,11 +2963,23 @@ class TiledSMISWAXSLoader:
         """
         try:
             if self._dask_catalog_client is None:
-                from tiled.client import from_uri
-                kwargs: dict[str, Any] = {"structure_clients": "dask"}
-                if self.api_key is not None:
-                    kwargs["api_key"] = self.api_key
-                node = from_uri(self.tiled_uri, **kwargs)
+                # The numpy and dask clients can share one authenticated
+                # Context and connection pool instead of reconnecting.
+                try:
+                    from tiled.client.constructors import from_context
+                    root = self._get_root_client()
+                    node = from_context(
+                        root.context, structure_clients="dask",
+                        node_path_parts=[part for part in root.path_parts if part],
+                    )
+                except (ImportError, AttributeError, TypeError):
+                    # Preserve compatibility with clients that do not expose
+                    # a context or node path.
+                    from tiled.client import from_uri
+                    kwargs: dict[str, Any] = {"structure_clients": "dask"}
+                    if self.api_key is not None:
+                        kwargs["api_key"] = self.api_key
+                    node = from_uri(self.tiled_uri, **kwargs)
                 for part in self.catalog.split("/"):
                     if part:
                         node = node[part]
@@ -2752,6 +3018,8 @@ class TiledSMISWAXSLoader:
         image_cache_path: str | Path | None = None,
         incident_angle_deg: float | None = None,
         theta_offset: float = 0.0,
+        _run: Any | None = None,
+        indexed: bool = False,
     ) -> xr.DataArray | None:
         """
         Load raw images for one run.
@@ -2769,6 +3037,11 @@ class TiledSMISWAXSLoader:
         image_cache_path : str, Path, or None
             If given, attempt to read images from this HDF5 cache file
             before falling back to tiled.
+        indexed : bool
+            Defer remote detector reads until xarray indexes the image. Use
+            ``raw.isel(...).values`` for a bounded read; ``raw.values`` (or
+            ``raw.data``) requests the entire selection. The default retains
+            the Dask-backed loader interface for existing callers.
         incident_angle_deg : float or None
             Manual per-frame incident-angle override (degrees).  ``None``
             (default) auto-resolves via :func:`resolve_incident_angle`
@@ -2786,17 +3059,21 @@ class TiledSMISWAXSLoader:
             SAXS: dims (pix_y, pix_x) or (frame, pix_y, pix_x)
             WAXS: dims (waxs_arc, pix_y, pix_x)
         """
-        run = self._get_run(uid)
+        run = _run if _run is not None else self._get_run(uid)
         overrides = dict(geo_overrides or {})
+
+        def dask_run():
+            # A Tiled run already carries its authenticated context and item.
+            # Change the child-client dispatch locally instead of re-opening it.
+            selected = run.run if isinstance(run, _ReductionRun) else run
+            if hasattr(selected, 'new_variation'):
+                return selected.new_variation(structure_clients='dask')
+            return self._get_dask_run(uid)
 
         # Pre-populate baseline cache from HDF5 if available — avoids
         # tiled round-trips in resolve_*_geometry and load_*_raw.
         if image_cache_path is not None:
             _prepopulate_caches_from_h5(run, image_cache_path)
-
-        # Dask-client run for lazy, block-chunked image reads (falls back to
-        # the eager reader inside load_*_raw if unavailable).
-        dask_run = self._get_dask_run(uid)
 
         if detector == "saxs":
             if not _has_primary_field(run, SAXS_IMAGE_FIELD):
@@ -2804,8 +3081,10 @@ class TiledSMISWAXSLoader:
             geo = resolve_saxs_geometry(
                 run, energy_kev=self.energy_kev, **overrides
             )
+            self._loaded_geometry[(uid, detector)] = geo
             return load_saxs_raw(run, geo, extra_attrs=extra_attrs,
-                                 image_cache_path=image_cache_path, dask_run=dask_run,
+                                 image_cache_path=image_cache_path,
+                                 _dask_run_factory=dask_run, indexed=indexed,
                                  incident_angle_deg=incident_angle_deg,
                                  theta_offset=theta_offset)
 
@@ -2815,8 +3094,10 @@ class TiledSMISWAXSLoader:
             geo = resolve_waxs_geometry(
                 run, energy_kev=self.energy_kev, **overrides
             )
+            self._loaded_geometry[(uid, detector)] = geo
             return load_waxs_raw(run, geo, extra_attrs=extra_attrs,
-                                 image_cache_path=image_cache_path, dask_run=dask_run,
+                                 image_cache_path=image_cache_path,
+                                 _dask_run_factory=dask_run, indexed=indexed,
                                  incident_angle_deg=incident_angle_deg,
                                  theta_offset=theta_offset)
 
@@ -2842,14 +3123,17 @@ class TiledSMISWAXSLoader:
         -------
         dict with keys ``'saxs'`` and ``'waxs'``, each an xr.DataArray.
         """
+        run = self._get_run(uid)
+        if run.metadata.get('stop'):
+            run = _ReductionRun(run)
         return {
             "saxs": self.loadSingleImage(
                 uid, "saxs", geo_overrides=geo_overrides, extra_attrs=extra_attrs,
-                incident_angle_deg=incident_angle_deg, theta_offset=theta_offset,
+                incident_angle_deg=incident_angle_deg, theta_offset=theta_offset, _run=run,
             ),
             "waxs": self.loadSingleImage(
                 uid, "waxs", geo_overrides=geo_overrides, extra_attrs=extra_attrs,
-                incident_angle_deg=incident_angle_deg, theta_offset=theta_offset,
+                incident_angle_deg=incident_angle_deg, theta_offset=theta_offset, _run=run,
             ),
         }
 
