@@ -73,6 +73,7 @@ class UploadSession:
     tiled_uri: str = SMI_TILED_URI
     catalog: str = "smi/processed"
     proposal_id: str | None = None
+    reader: Any = field(default=None, repr=False)  # optional already-authenticated root
 
     _client: Any = field(default=None, init=False, repr=False)
     _catalog_node: Any = field(default=None, init=False, repr=False)
@@ -94,6 +95,10 @@ class UploadSession:
         return self._client
 
     def _read_root(self):
+        if self.reader is not None:
+            if self.reader.context.api_key:
+                raise ValueError("The read client must use a personal Tiled login")
+            return self.reader
         if self._reader is None:
             from tiled.client import from_uri
 
@@ -101,6 +106,13 @@ class UploadSession:
                 raise ValueError("Unset TILED_API_KEY to use your personal Tiled login for reads")
             self._reader = from_uri(self.tiled_uri, timeout=60)
         return self._reader
+
+    def close(self):
+        """Close connections opened here, leaving a supplied reader open."""
+        for root in (self._client, self._reader):
+            if root is not None:
+                root.context.close()
+        self._client = self._reader = self._catalog_node = None
 
     def _get_catalog(self) -> Any:
         parts = self.catalog.split("/")
