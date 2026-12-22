@@ -31,14 +31,18 @@ SMI_TILED_URI = "https://tiled.nsls2.bnl.gov"
 
 def _write_dataset(parent, dataset, key, tags):
     """Use Tiled's xarray layout, setting access tags on every child."""
+    import dask
     from tiled.structures.core import Spec
 
     node = parent.create_container(key=key, specs=[Spec("xarray_dataset")],
                                    metadata={"attrs": dataset.attrs}, access_tags=tags)
     for name, variable in dataset.variables.items():
         spec = "xarray_coord" if name in dataset.coords else "xarray_data_var"
-        node.write_array(variable.data, key=name, dims=variable.dims, specs=[Spec(spec)],
-                         metadata={"attrs": variable.attrs}, access_tags=tags)
+        # Tiled uploads the blocks of a chunked array on dask's thread pool.
+        # One block at a time keeps a large upload from flooding the server.
+        with dask.config.set(scheduler="threads", num_workers=1):
+            node.write_array(variable.data, key=name, dims=variable.dims, specs=[Spec(spec)],
+                             metadata={"attrs": variable.attrs}, access_tags=tags)
 
 
 @dataclass

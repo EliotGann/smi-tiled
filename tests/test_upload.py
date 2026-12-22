@@ -87,6 +87,39 @@ def test_dataset_access_tags():
     assert all(call.kwargs["access_tags"] == tags for call in variables)
 
 
+def test_dataset_blocks_upload_one_at_a_time():
+    """A chunked variable must not fan its block uploads out over dask threads."""
+    pytest.importorskip("tiled.structures.core")
+    import threading
+    import time
+    from unittest.mock import Mock
+
+    import dask.array as da
+
+    lock, live, peak = threading.Lock(), [0], [0]
+
+    def upload(block):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.01)
+        with lock:
+            live[0] -= 1
+        return block
+
+    def write_array(array, **kwargs):
+        # What tiled's write_array does with a chunked array.
+        array.map_blocks(upload, dtype=array.dtype).compute()
+
+    parent = Mock()
+    parent.create_container.return_value.write_array.side_effect = write_array
+    dataset = xr.Dataset({"intensity": ("frame", da.zeros(16, chunks=1))})
+
+    upload_module._write_dataset(parent, dataset, "per_frame", ["smi_beamline"])
+
+    assert peak[0] == 1
+
+
 def test_writer_credentials_are_local_and_host_bound(monkeypatch):
     client = pytest.importorskip("tiled.client")
     from unittest.mock import Mock
