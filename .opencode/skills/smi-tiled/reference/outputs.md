@@ -244,11 +244,19 @@ GI uses sample-frame (qxy, qz) instead of (q, chi). The lab-to-sample rotation i
 
 ```
 qx_s = qx_lab
-qy_s = qy_lab * sin(αᵢ) - qz_lab * cos(αᵢ)
-qz_s = qy_lab * cos(αᵢ) + qz_lab * sin(αᵢ)
+qy_s = -qy_lab * sin(αᵢ) - qz_lab * cos(αᵢ)
+qz_s = qy_lab * cos(αᵢ) - qz_lab * sin(αᵢ)
 ```
 
 ### Line cut helpers (built-in, no `apply_line_cuts` needed)
+
+Here `qz_lab` is the detector model's **downstream** component, distinct from
+the facility's upstream +Z. Positive grazing incidence gives an outgoing
+specular ray at 2αᵢ with qxy = 0 and qz = 2k sin(αᵢ). Each frame uses its own
+arm angle on a shared grid. Through `9614279`, GI used the opposite incidence
+rotation and the first frame's arm for the entire stack. Re-reduce old GI data
+before comparing nonzero-incidence or multi-arm maps; changing axis labels
+on a previously binned map cannot correct it.
 
 ```python
 qxy, I_qxy = result.line_cut_qxy(qz_center=0.5, qz_width=0.05, frame=None)

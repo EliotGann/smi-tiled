@@ -1674,17 +1674,17 @@ def _get_primary_field_node(run: Any, field: str) -> Any:
     # Modern bluesky-tiled layout: primary -> data -> <field>
     try:
         data_node = primary["data"]
-    except Exception:
+    except (KeyError, IndexError, TypeError):
         data_node = None
     if data_node is not None:
         try:
             return data_node[field]
-        except Exception:
+        except (KeyError, IndexError, TypeError):
             pass
     # Fallback: field hangs directly off primary
     try:
         return primary[field]
-    except Exception as exc:  # pragma: no cover - defensive
+    except (KeyError, IndexError, TypeError) as exc:
         raise KeyError(
             f"Field '{field}' not found in primary stream of run."
         ) from exc
@@ -2214,6 +2214,9 @@ def load_saxs_raw(
         "scan_id":     start.get("scan_id"),
         "sample_name": start.get("sample_name", ""),
     }
+    energy_axis = _read_scan_axis(run, 'energy_energy', cache_path=image_cache_path)
+    if energy_axis is not None and np.size(energy_axis) in (1, n_frames):
+        attrs['smi_energy_per_frame_ev'] = np.asarray(energy_axis, dtype=float).ravel().tolist()
     if extra_attrs:
         attrs.update(extra_attrs)
     # Drop None-valued attrs so the DataArray is netCDF/Zarr/Tiled

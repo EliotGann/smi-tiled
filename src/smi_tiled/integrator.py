@@ -332,7 +332,7 @@ def _waxs_cache_key(
         cal.pixel_size_mm,
         cal.beam_center_row,
         cal.beam_center_col,
-        tuple(cal.panel_col_ranges),
+        tuple(tuple(pair) for pair in cal.panel_col_ranges),
         tuple(cal.panel_offsets_deg),
         tuple(cal.panel_row_shifts),
         tuple(cal.panel_col_shifts),
@@ -344,6 +344,8 @@ def _waxs_cache_key(
         cal.q_horizontal_sign,
         cal.q_vertical_sign,
         cal.rotation_k,
+        cal.center_reference,
+        cal.solid_angle_model,
         image_shape,
         flip_horizontal,
         round(qx_shift_nm, 10),
@@ -408,6 +410,8 @@ class WAXSCalibration:
     q_horizontal_sign: float = -1.0
     q_vertical_sign: float = -1.0
     rotation_k: int = 3
+    center_reference: str = 'legacy_intercept'
+    solid_angle_model: str = 'legacy_axial'
 
     @property
     def wavelength_nm(self) -> float:
@@ -432,7 +436,9 @@ class WAXSCalibration:
     def beam_center_at_angle(self, theta_deg: float) -> Tuple[float, float]:
         row = float(self.beam_center_row)
         col = float(self.beam_center_col)
-        if self.sample_offset_x_mm != 0 or self.sample_offset_z_mm != 0:
+        if self.center_reference not in ('legacy_intercept', 'surveyed_detector'):
+            raise ValueError('unknown WAXS center reference')
+        if self.center_reference == 'legacy_intercept' and (self.sample_offset_x_mm != 0 or self.sample_offset_z_mm != 0):
             th = np.deg2rad(theta_deg + self.theta_zero_deg)
             dx_mm = (self.sample_offset_x_mm * (np.cos(th) - 1.0)
                      - self.sample_offset_z_mm * np.sin(th))
@@ -468,6 +474,7 @@ class MultiPanelArcDetector:
         theta_zero_deg: float = 0.0,
         sample_offset_x_mm: float = 0.0,
         sample_offset_z_mm: float = 0.0,
+        solid_angle_model: str = 'legacy_axial',
     ) -> None:
         self.ny, self.nx = image_shape
         self.panel_specs = list(panel_specs)
@@ -479,6 +486,9 @@ class MultiPanelArcDetector:
         self.theta_zero_deg = float(theta_zero_deg)
         self.sample_offset_x_mm = float(sample_offset_x_mm)
         self.sample_offset_z_mm = float(sample_offset_z_mm)
+        if solid_angle_model not in ('legacy_axial', 'panel_normal'):
+            raise ValueError('solid_angle_model must be legacy_axial or panel_normal')
+        self.solid_angle_model = solid_angle_model
 
     def qmap(self, theta_deg: float) -> xr.Dataset:
         """Compute per-pixel q-vectors and solid angle for a given arc angle."""
@@ -569,8 +579,16 @@ class MultiPanelArcDetector:
         qabs = np.sqrt(qx**2 + qy**2 + qz**2)
 
         pixel_area_mm2 = p_mm * p_mm
+        projection = pz_mm
+        if self.solid_angle_model == 'panel_normal':
+            projection = np.full_like(pz_mm, np.nan)
+            for panel, alpha in zip(self.panel_specs, alphas_det):
+                col = panel.image_cols
+                normal_angle = theta_rad + alpha
+                projection[:, col] = (pz_mm[:, col] * np.cos(normal_angle)
+                                      - px_mm[:, col] * np.sin(normal_angle))
         with np.errstate(invalid="ignore", divide="ignore"):
-            solid_angle = pixel_area_mm2 * np.maximum(pz_mm, 0.0) / (r**3)
+            solid_angle = pixel_area_mm2 * np.maximum(projection, 0.0) / (r**3)
 
         return xr.Dataset(
             {
@@ -2432,8 +2450,11 @@ def lab_to_sample_frame(
     cos_ai = np.cos(ai)
     sin_ai = np.sin(ai)
     qx_s = qx_lab
-    qy_s = qy_lab * sin_ai - qz_lab * cos_ai
-    qz_s = qy_lab * cos_ai + qz_lab * sin_ai
+    # qmap's local third axis follows the incoming beam (downstream).
+    # For positive incidence, the outward normal points partly upstream:
+    # k_in dot n = -k sin(alpha_i). The in-plane axis points upstream at 0°.
+    qy_s = -qy_lab * sin_ai - qz_lab * cos_ai
+    qz_s = qy_lab * cos_ai - qz_lab * sin_ai
     return qx_s, qy_s, qz_s
 
 
@@ -2499,6 +2520,19 @@ def find_incident_angle(
     return ai, source
 
 
+def _gi_lab_map(cal, rot_shape, arc, energy_ev):
+    det = MultiPanelArcDetector(
+        image_shape=rot_shape, panel_specs=cal.make_panel_specs(),
+        wavelength_nm=wavelength_nm_from_energy_kev(energy_ev / 1000), pixel_size_mm=cal.pixel_size_mm,
+        sample_distance_mm=cal.sample_distance_mm, beam_center_px=cal.beam_center_at_angle(arc),
+        theta_zero_deg=cal.theta_zero_deg, sample_offset_x_mm=cal.sample_offset_x_mm,
+        sample_offset_z_mm=cal.sample_offset_z_mm,
+        solid_angle_model=cal.solid_angle_model,
+    )
+    ds = det.qmap(arc)
+    return cal.q_horizontal_sign * ds.qx.values, cal.q_vertical_sign * ds.qy.values, ds.qz.values
+
+
 def integrate_waxs_gi(
     waxs_raw: xr.DataArray,
     mask_fn,
@@ -2510,6 +2544,7 @@ def integrate_waxs_gi(
     dezinger_kernel: int = 5,
     pixel_splitting: int = 1,
     progress: ProgressCallback | None = None,
+    grid_edges: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """WAXS GI reduction: bin each frame into (qxy, qz) in the sample frame.
 
@@ -2534,66 +2569,71 @@ def integrate_waxs_gi(
     Returns
     -------
     dict with keys ``qxy_grid``, ``qz_grid``, ``frames``, ``summed``,
-    ``q_chi_frames``, ``iq_frames``.
+    ``q_chi_frames``, ``summed_ds``. All frames share one grid covering the
+    union of the supplied arm and incident-angle geometries.
     """
     if cal is None:
         cal = WAXSCalibration(**_DEFAULT_CAL)
 
-    images = np.asarray(waxs_raw.values, dtype=float)
-    if images.ndim == 2:
-        images = images[np.newaxis, :, :]
-    n_frames = images.shape[0]
+    from functools import lru_cache
 
-    arc_angles = np.asarray(
-        waxs_raw.coords[waxs_raw.dims[0]].values, dtype=float,
-    )
+    single = waxs_raw.ndim == 2
+    n_frames = 1 if single else waxs_raw.shape[0]
+    if waxs_raw.ndim not in (2, 3) or n_frames == 0:
+        raise ValueError('GI integration requires at least one 2-D WAXS frame')
+    arc_coord = waxs_raw.coords.get('waxs_arc')
+    if arc_coord is None and not single and waxs_raw.dims[0] in waxs_raw.coords:
+        arc_coord = waxs_raw.coords[waxs_raw.dims[0]]
+    if arc_coord is None:
+        raise ValueError('GI integration requires a WAXS arm angle coordinate')
+    arc_angles = np.asarray(arc_coord.values, dtype=float)
+    if arc_angles.ndim == 0:
+        arc_angles = np.full(n_frames, arc_angles.item())
     bsx_per_frame = np.asarray(
         waxs_raw.attrs.get("smi_waxs_bsx_per_frame", [0.0] * n_frames),
         dtype=float,
     )
     alpha_arr = np.asarray(alpha_i_deg, dtype=float)
     if alpha_arr.size == 1:
-        alpha_arr = np.full(n_frames, float(alpha_arr))
+        alpha_arr = np.full(n_frames, alpha_arr.item())
+    for name, angles in [('arm', arc_angles), ('incident', alpha_arr)]:
+        if angles.shape != (n_frames,) or not np.isfinite(angles).all():
+            raise ValueError(f'Expected one finite {name} angle per WAXS frame')
 
-    # Build detector geometry (constant arc for GI scans)
-    img_0_rot, _ = rotate_image_and_mask(images[0], k=cal.rotation_k)
-    rot_shape = img_0_rot.shape
-    theta_arc = float(arc_angles[0])
-    bc = cal.beam_center_at_angle(theta_arc)
-    det = MultiPanelArcDetector(
-        image_shape=rot_shape,
-        panel_specs=cal.make_panel_specs(),
-        wavelength_nm=cal.wavelength_nm,
-        pixel_size_mm=cal.pixel_size_mm,
-        sample_distance_mm=cal.sample_distance_mm,
-        beam_center_px=bc,
-        theta_zero_deg=cal.theta_zero_deg,
-        sample_offset_x_mm=cal.sample_offset_x_mm,
-        sample_offset_z_mm=cal.sample_offset_z_mm,
-    )
-    qds = det.qmap(theta_arc)
-    # Apply the same sign conventions as the transmission code so that
-    # "up" in the lab frame is positive qy.
-    qx_lab = cal.q_horizontal_sign * np.asarray(qds["qx"].values, dtype=float)
-    qy_lab = cal.q_vertical_sign * np.asarray(qds["qy"].values, dtype=float)
-    qz_lab_arr = np.asarray(qds["qz"].values, dtype=float)
+    raw_shape = waxs_raw.shape[-2:]
+    rot_shape = raw_shape[::-1] if cal.rotation_k % 2 else raw_shape
+
+    @lru_cache(maxsize=2)
+    def lab_map(arc, energy):
+        return _gi_lab_map(cal, rot_shape, arc, energy)
+
+    @lru_cache(maxsize=2)
+    def sample_map(arc, alpha, energy):
+        x, y, z = lab_to_sample_frame(*lab_map(arc, energy), alpha)
+        return np.sign(x) * np.sqrt(x ** 2 + y ** 2), z
 
     # --- First pass: global qxy/qz range ---
     _qxy_mn, _qxy_mx, _qz_mn, _qz_mx = [], [], [], []
-    for fi in range(n_frames):
-        qx_s, qy_s, qz_s = lab_to_sample_frame(
-            qx_lab, qy_lab, qz_lab_arr, alpha_arr[fi],
-        )
-        qxy = np.sign(qx_s) * np.sqrt(qx_s ** 2 + qy_s ** 2)
-        ok = np.isfinite(qxy) & np.isfinite(qz_s)
-        if ok.any():
-            _qxy_mn.append(float(np.nanmin(qxy[ok])))
-            _qxy_mx.append(float(np.nanmax(qxy[ok])))
-            _qz_mn.append(float(np.nanmin(qz_s[ok])))
-            _qz_mx.append(float(np.nanmax(qz_s[ok])))
-
-    qxy_edges = np.linspace(min(_qxy_mn), max(_qxy_mx), n_qxy + 1)
-    qz_edges = np.linspace(min(_qz_mn), max(_qz_mx), n_qz + 1)
+    energies = np.asarray(waxs_raw.attrs.get('smi_energy_per_frame_ev', cal.energy_kev * 1000), dtype=float)
+    if energies.size == 1:
+        energies = np.full(n_frames, energies.item())
+    if energies.shape != (n_frames,) or not np.all(np.isfinite(energies) & (energies > 0)):
+        raise ValueError('Expected one positive photon energy per WAXS frame')
+    if grid_edges is None:
+        for arc, alpha, energy in dict.fromkeys(zip(arc_angles, alpha_arr, energies)):
+            qxy, qz_s = sample_map(arc, alpha, energy)
+            ok = np.isfinite(qxy) & np.isfinite(qz_s)
+            if ok.any():
+                _qxy_mn.append(float(np.nanmin(qxy[ok])))
+                _qxy_mx.append(float(np.nanmax(qxy[ok])))
+                _qz_mn.append(float(np.nanmin(qz_s[ok])))
+                _qz_mx.append(float(np.nanmax(qz_s[ok])))
+        qxy_edges = np.linspace(min(_qxy_mn), max(_qxy_mx), n_qxy + 1)
+        qz_edges = np.linspace(min(_qz_mn), max(_qz_mx), n_qz + 1)
+    else:
+        from .profiles import _edges
+        qxy_edges, qz_edges = (_edges(edge, 'GI grid') for edge in grid_edges)
+        n_qxy, n_qz = len(qxy_edges)-1, len(qz_edges)-1
     qxy_grid = 0.5 * (qxy_edges[:-1] + qxy_edges[1:])
     qz_grid = 0.5 * (qz_edges[:-1] + qz_edges[1:])
 
@@ -2601,18 +2641,23 @@ def integrate_waxs_gi(
     accum_I = np.zeros((n_qxy, n_qz), dtype=float)
     accum_N = np.zeros((n_qxy, n_qz), dtype=float)
     frame_maps: list[np.ndarray] = []
+    frame_counts: list[np.ndarray] = []
 
     for fi in range(n_frames):
         theta_f = float(arc_angles[fi])
         ai = alpha_arr[fi]
         bsx = float(bsx_per_frame[fi]) if fi < len(bsx_per_frame) else 0.0
 
-        img_rot, _ = rotate_image_and_mask(images[fi], k=cal.rotation_k)
+        if fi % IMAGE_BLOCK_FRAMES == 0:
+            block = (np.asarray(waxs_raw.variable)[None] if single else
+                     np.asarray(waxs_raw.variable[fi:fi + IMAGE_BLOCK_FRAMES]))
+        image = np.asarray(block[fi % IMAGE_BLOCK_FRAMES], dtype=float)
+        img_rot, _ = rotate_image_and_mask(image, k=cal.rotation_k)
 
         mask_rot = None
         if mask_fn is not None:
             try:
-                mask_rot = mask_fn(images[fi].shape, theta_f, bsx)
+                mask_rot = mask_fn(raw_shape, theta_f, bsx)
             except Exception as exc:
                 warnings.warn(
                     f"mask_fn failed for frame {fi}: {exc}", stacklevel=2,
@@ -2625,10 +2670,7 @@ def integrate_waxs_gi(
             )
             mask_rot = (mask_rot & dz) if mask_rot is not None else dz
 
-        qx_s, qy_s, qz_s = lab_to_sample_frame(
-            qx_lab, qy_lab, qz_lab_arr, ai,
-        )
-        qxy = np.sign(qx_s) * np.sqrt(qx_s ** 2 + qy_s ** 2)
+        qxy, qz_s = sample_map(theta_f, ai, energies[fi])
 
         valid = np.isfinite(qxy) & np.isfinite(qz_s) & np.isfinite(img_rot)
         if mask_rot is not None:
@@ -2640,6 +2682,7 @@ def integrate_waxs_gi(
         )
         accum_I += I_hist
         accum_N += N_hist
+        frame_counts.append(N_hist)
 
         with np.errstate(invalid="ignore", divide="ignore"):
             frame_maps.append(np.where(N_hist > 0, I_hist / N_hist, np.nan))
@@ -2652,15 +2695,6 @@ def integrate_waxs_gi(
 
     # Build xr.Dataset outputs paralleling the transmission path
     # Per-frame qxy-qz maps as xr.Dataset
-    frame_qchi: list[xr.Dataset] = []
-    for fmap in frame_maps:
-        frame_qchi.append(xr.Dataset(
-            {
-                "intensity": (("qxy", "qz"), fmap),
-            },
-            coords={"qxy": qxy_grid, "qz": qz_grid},
-        ))
-
     # Stacked per-frame dataset
     q_chi_frames = xr.Dataset(
         {
@@ -2668,9 +2702,13 @@ def integrate_waxs_gi(
                 ("frame", "qxy", "qz"),
                 np.stack(frame_maps, axis=0),
             ),
+            'counts': (('frame', 'qxy', 'qz'), np.stack(frame_counts, axis=0)),
         },
         coords={
             "frame": np.arange(n_frames, dtype=int),
+            "waxs_arc": ("frame", arc_angles, {"units": "degree"}),
+            "incident_angle_deg": ("frame", alpha_arr, {"units": "degree"}),
+            'energy_ev': ('frame', energies, {'units': 'eV'}),
             "qxy": qxy_grid,
             "qz": qz_grid,
         },
@@ -2684,6 +2722,11 @@ def integrate_waxs_gi(
         },
         coords={"qxy": qxy_grid, "qz": qz_grid},
     )
+
+    for ds in (q_chi_frames, summed_ds):
+        ds.qxy.attrs.update(units='nm^-1', long_name='signed in-plane scattering vector magnitude')
+        ds.qz.attrs.update(units='nm^-1', long_name='scattering vector along outward surface normal')
+        ds.attrs['incident_angle_convention'] = 'positive grazing incidence: k_in dot n = -k sin(alpha_i)'
 
     return {
         "qxy_grid": qxy_grid,
@@ -2720,6 +2763,7 @@ def reduce_smi_gi(
     progress: ProgressCallback | None = None,
     # ---- Optional derived-analysis stages (smi_tiled.derived) ----
     line_cuts: "Sequence[Any] | None" = None,
+    run: Any | None = None,
 ) -> GIReductionResult:
     """Full grazing-incidence WAXS reduction pipeline.
 
@@ -2802,12 +2846,19 @@ def reduce_smi_gi(
             image_cache_path = None
 
     # --- Connect & get metadata ---
-    from tiled.client import from_uri
-    client = from_uri(tiled_uri)
-    run = client[catalog + "/" + uid]
+    loader = TiledSMISWAXSLoader(tiled_uri=tiled_uri, catalog=catalog)
+    if run is None:
+        run = loader._get_run(uid)
+    elif run.metadata['start'].get('uid') != uid:
+        raise ValueError('selected run does not match uid')
     start = run.metadata.get("start", {})
     sample_name = start.get("sample_name", "")
-    n_frames = start.get("num_points", 1)
+    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path,
+                                      incident_angle_deg=incident_angle_deg, theta_offset=theta_offset,
+                                      _run=run, indexed=True)
+    if waxs_raw is None:
+        raise RuntimeError(f"No WAXS data in scan {uid}")
+    n_frames = waxs_raw.shape[0] if waxs_raw.ndim == 3 else 1
     scan_motor = (start.get("motors") or ["unknown"])[0]
 
     # --- Incident angle ---
@@ -2828,12 +2879,6 @@ def reduce_smi_gi(
     except Exception:
         pass
 
-    # --- Load WAXS images ---
-    loader = TiledSMISWAXSLoader(tiled_uri=tiled_uri, catalog=catalog)
-    waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path,
-                                      _run=run)
-    if waxs_raw is None:
-        raise RuntimeError(f"No WAXS data in scan {uid}")
     t_load = _time.perf_counter()
 
     if progress is not None:
@@ -2845,7 +2890,7 @@ def reduce_smi_gi(
         _cache_start = _time.perf_counter()
         try:
             path = populate_cache(uid, run, cache_path=_cache_target_path,
-                                  image_data={WAXS_IMAGE_FIELD: waxs_raw.data})
+                                  image_data={WAXS_IMAGE_FIELD: waxs_raw.variable})
             waxs_raw = _reuse_cached_raw(waxs_raw, path, WAXS_IMAGE_FIELD)
         except Exception:
             import logging
@@ -2868,9 +2913,17 @@ def reduce_smi_gi(
 
     # --- WAXS calibration ---
     cal_dict: dict[str, Any] = dict(_DEFAULT_CAL)
+    # Use the rotated-view center from the loader, not raw ophyd center fields.
+    geo = loader._loaded_geometry.get((uid, 'waxs'))
+    if geo is not None:
+        cal_dict.update(beam_center_row=geo.beam_center_row_px, beam_center_col=geo.beam_center_col_px,
+                        theta_zero_deg=geo.theta_zero_deg, sample_offset_x_mm=geo.sample_offset_x_mm,
+                        sample_offset_z_mm=geo.sample_offset_z_mm, energy_kev=geo.energy_ev/1000)
     cal_dict["beam_col_per_arc_deg"] = waxs_beam_col_per_arc_deg
     if waxs_cal_overrides:
         cal_dict.update(waxs_cal_overrides)
+        if 'energy_kev' in waxs_cal_overrides:
+            waxs_raw = waxs_raw.assign_attrs(smi_energy_per_frame_ev=1000. * waxs_cal_overrides['energy_kev'])
     waxs_cal = WAXSCalibration(**cal_dict)
 
     if progress is not None:
@@ -3045,6 +3098,9 @@ def integrate_saxs(
     build_frame_qchi: bool = True,
     frame_qchi_store: "str | Path | None" = None,
     progress: ProgressCallback | None = None,
+    background: np.ndarray | None = None,
+    background_region: np.ndarray | None = None,
+    background_scale: float | None = None,
 ) -> dict[str, Any]:
     """SAXS reduction via direct pixel-space q-map and histogram binning.
 
@@ -3077,6 +3133,14 @@ def integrate_saxs(
         n_frames = int(saxs_raw.shape[0])
         ny, nx = saxs_raw.shape[-2:]
     shape = (ny, nx)
+
+    reference_energy = float(attrs.get('energy', 1239.841984 / wavelength_nm))
+    energies = np.asarray(attrs.get('smi_energy_per_frame_ev', reference_energy), dtype=float).ravel()
+    if energies.size == 1:
+        energies = np.full(n_frames, energies.item())
+    if energies.shape != (n_frames,) or not np.all(np.isfinite(energies) & (energies > 0)) or not (np.isfinite(reference_energy) and reference_energy > 0):
+        raise ValueError('expected positive photon energies matching the SAXS frames')
+    ratios = energies / reference_energy
 
     def _load_block(s: int, e: int) -> np.ndarray:
         """Frames [s:e) as a float64 ndarray (m, ny, nx); computes if lazy."""
@@ -3145,7 +3209,7 @@ def integrate_saxs(
     ws_kw = dict(mask_options.pop("waxs_shadow", {}) or {})
     ap_kw = dict(mask_options.pop("aperture", {}) or {})
 
-    large_area_mask, _, _ = make_saxs_large_area_masks(
+    large_area_mask, shadow_mask, _ = make_saxs_large_area_masks(
         shape,
         q2d,
         waxs_arc,
@@ -3160,6 +3224,9 @@ def integrate_saxs(
     # (~2 GB of bool at 800 frames).  Dezinger (on the raw frame) is folded in
     # there too.
     def _large_slice(idx: int):
+        if ratios[idx] != 1.0:
+            aperture = _make_aperture_mask(q2d * ratios[idx], **{**_DEFAULT_SAXS_APERTURE, **ap_kw})
+            return shadow_mask[0 if shadow_mask.shape[0] == 1 else idx] & aperture
         if large_area_mask.shape[0] == 1:
             return large_area_mask[0]
         if large_area_mask.shape[0] >= n_frames:
@@ -3179,8 +3246,8 @@ def integrate_saxs(
     # The mask already excludes bad/beamstop pixels, so the literal
     # min/max of surviving q is the right physical range.
     if q_vals.size > 0:
-        q_min = float(np.nanmin(q_vals))
-        q_max = float(np.nanmax(q_vals))
+        q_min = float(np.nanmin(q_vals)) * ratios.min()
+        q_max = float(np.nanmax(q_vals)) * ratios.max()
         q_edges = np.linspace(q_min, q_max, n_q + 1)
     else:
         q_edges = np.linspace(0.0, 10.0, n_q + 1)
@@ -3206,8 +3273,14 @@ def integrate_saxs(
     # pixel falls into — only the per-frame intensities and validity mask vary.
     # ``_SplitBinPlan`` turns per-frame integration into a sparse mat-vec.
     _t_plan = _time.perf_counter()
-    plan = _SplitBinPlan(q2d, chi_deg_2d, q_edges, chi_edges,
-                         pixel_splitting=pixel_splitting)
+    from functools import lru_cache
+
+    @lru_cache(maxsize=2)
+    def bin_plan(ratio):
+        return _SplitBinPlan(q2d if ratio == 1.0 else q2d * ratio, chi_deg_2d,
+                             q_edges, chi_edges, pixel_splitting=pixel_splitting)
+
+    bin_plan(ratios[0])
     print(f"  [integrate_saxs] bin-plan precompute: "
           f"{_time.perf_counter() - _t_plan:.3f}s")
 
@@ -3230,6 +3303,7 @@ def integrate_saxs(
 
     _t_loop = _time.perf_counter()
     _t_io = _t_dez = _t_hist_total = _t_qchi_total = 0.0
+    bg_scales = []
 
     # Double-buffered I/O: prefetch the next block while processing the current one.
     from concurrent.futures import ThreadPoolExecutor
@@ -3250,6 +3324,10 @@ def integrate_saxs(
         for j in range(bend - bstart):
             idx = bstart + j
             img_raw = block[j]
+            if background is not None:
+                from .profiles import subtract_background
+                img_raw, scale = subtract_background(img_raw, background, scale=background_scale, region=background_region)
+                bg_scales.append(scale)
             # Dezinger flags hot pixels on the RAW frame (before SA scaling).
             _td = _time.perf_counter()
             dz = (dezinger(img_raw, kernel_size=dezinger_kernel,
@@ -3272,7 +3350,7 @@ def integrate_saxs(
             valid = pfv & np.isfinite(img)
 
             _th = _time.perf_counter()
-            i_hist, n_hist = plan.integrate_frame(img, valid)
+            i_hist, n_hist = bin_plan(ratios[idx]).integrate_frame(img, valid)
             _t_hist_total += _time.perf_counter() - _th
             accum_I += i_hist
             accum_N += n_hist
@@ -3307,6 +3385,8 @@ def integrate_saxs(
     else:
         out["q_chi_frames"] = None
     out["iq_frames"] = _stack_iq_frames(frame_iq)
+    if bg_scales:
+        out['iq_frames']['background_scale'] = ('frame', bg_scales)
 
     # Detector-space xr.Dataset from the accumulated raw frames / masks.  The
     # SAXS q-maps are identical for every frame (fixed transmission geometry),
@@ -3329,6 +3409,11 @@ def integrate_saxs(
             },
             coords={"frame": np.arange(n_frames, dtype=int)},
         )
+        if not np.all(ratios == 1.0):
+            factor = ratios[0] if np.all(ratios == ratios[0]) else xr.DataArray(ratios, dims='frame')
+            for name in ('q_abs', 'q_horizontal', 'q_vertical'):
+                out['ds'][name] = factor * out['ds'][name]
+        out['ds'] = out['ds'].assign_coords(energy_ev=('frame', energies))
     else:
         out["ds"] = None
     print(f"  [integrate_saxs] output build: "
@@ -3360,6 +3445,9 @@ def integrate_waxs(
     build_frame_qchi: bool = True,
     frame_qchi_store: "str | Path | None" = None,
     progress: ProgressCallback | None = None,
+    background: np.ndarray | None = None,
+    background_region: np.ndarray | None = None,
+    background_scale: float | None = None,
 ) -> dict[str, Any]:
     """WAXS reduction via MultiPanelArcDetector per arc-angle frame.
 
@@ -3413,6 +3501,7 @@ def integrate_waxs(
             theta_zero_deg=cal.theta_zero_deg,
             sample_offset_x_mm=cal.sample_offset_x_mm,
             sample_offset_z_mm=cal.sample_offset_z_mm,
+            solid_angle_model=cal.solid_angle_model,
         )
 
     # Pre-compute global q/chi range across all angles
@@ -3504,6 +3593,7 @@ def integrate_waxs(
     _t_waxs_qchi = 0.0
     _t_waxs_plan = 0.0
     _t_waxs_io = 0.0
+    bg_scales = []
 
     # Double-buffered I/O: prefetch the next block while processing the current one.
     from concurrent.futures import ThreadPoolExecutor as _TPE_waxs
@@ -3526,6 +3616,10 @@ def integrate_waxs(
             theta_f = float(arc_angles[fi])
             wl_nm = float(wavelength_per_frame_nm[fi])
             img_raw = _block[_j]
+            if background is not None:
+                from .profiles import subtract_background
+                img_raw, scale = subtract_background(img_raw, background, scale=background_scale, region=background_region)
+                bg_scales.append(scale)
             bsx = float(bsx_per_frame[fi]) if fi < len(bsx_per_frame) else 0.0
             img_rot, _ = rotate_image_and_mask(img_raw, k=cal.rotation_k)
 
@@ -3625,6 +3719,8 @@ def integrate_waxs(
     else:
         out["q_chi_frames"] = None
     out["iq_frames"] = _stack_iq_frames(frame_iq)
+    if bg_scales:
+        out['iq_frames']['background_scale'] = ('frame', bg_scales)
     if make_ds:
         out["ds"] = xr.Dataset(
             {
@@ -3665,6 +3761,45 @@ def integrate_waxs(
 # Combined reduction entry point
 # ===================================================================
 
+def _select_reduction_frames(run, scan_info, saxs, waxs, selection):
+    """Slice images lazily and apply exactly the same event selection to scalars."""
+    from .loader import _apply_primary_sort
+
+    if not isinstance(selection, slice) or selection.step not in (None, 1):
+        raise ValueError('frames must be a contiguous forward slice')
+    lengths = {raw.shape[0] if raw.ndim > 2 else 1 for raw in (saxs, waxs) if raw is not None}
+    if len(lengths) != 1:
+        raise ValueError('selected detectors must have matching event counts')
+    length = lengths.pop()
+    first, stop, _ = selection.indices(length)
+    if first >= stop:
+        raise ValueError('empty frame selection')
+
+    def subset(raw):
+        if raw is None or raw.ndim == 2:
+            return raw
+        data = raw.isel({raw.dims[0]: selection})
+        for key in ('smi_waxs_bsx_per_frame', 'smi_energy_per_frame_ev'):
+            if key in data.attrs and np.size(data.attrs[key]) == length:
+                values = np.asarray(data.attrs[key]).reshape(-1)[selection]
+                data = data.assign_attrs({key: values.tolist()})
+        return data
+
+    def event_values(values):
+        return _apply_primary_sort(np.asarray(values), run)[selection]
+
+    candidates = []
+    for field in scan_info.get('step_candidates', []):
+        values = event_values(field['values'])
+        finite = values[np.isfinite(values)]
+        if finite.size:
+            candidates.append(dict(field, values=values, n_unique=np.unique(finite).size,
+                                   min=finite.min(), max=finite.max()))
+    info = dict(scan_info, n_frames=stop-first, source_frame_range=(first, stop), step_candidates=candidates,
+                primary_strings={k: event_values(v) for k, v in scan_info.get('primary_strings', {}).items()})
+    return subset(saxs), subset(waxs), info
+
+
 def reduce_smi_combined(
     uid: str,
     tiled_uri: str = "https://tiled.nsls2.bnl.gov",
@@ -3703,6 +3838,7 @@ def reduce_smi_combined(
     line_cuts: "Sequence[Any] | None" = None,
     peak_fits: "Sequence[Any] | None" = None,
     run: Any | None = None,
+    frames: slice | None = None,
 ) -> CombinedReductionResult:
     """
     Full SAXS + WAXS reduction pipeline.
@@ -3718,6 +3854,9 @@ def reduce_smi_combined(
     run : optional
         Already selected Tiled run with this start UID. Reuse the object
         returned by scan discovery to avoid another catalog lookup.
+    frames : slice, optional
+        Contiguous event range. Slice detector reads and event metadata before
+        materializing pixels. A selection does not populate a whole-run cache.
     solid_angle_correction : bool
         Apply solid-angle correction to intensities.
     saxs_mask, waxs_mask : str, Path, dict, or None
@@ -3906,6 +4045,12 @@ def reduce_smi_combined(
                                       _run=run, indexed=True)
     waxs_raw = loader.loadSingleImage(uid, detector="waxs", image_cache_path=image_cache_path,
                                       _run=run, indexed=True)
+    frame_store_uid = uid
+    if frames is not None:
+        saxs_raw, waxs_raw, scan_info = _select_reduction_frames(run, scan_info, saxs_raw, waxs_raw, frames)
+        first, stop = scan_info['source_frame_range']
+        populate_disk_cache = False
+        frame_store_uid = f'{uid}_frames_{first}_{stop}'
     has_saxs = saxs_raw is not None
     has_waxs = waxs_raw is not None
     t_load = _time.perf_counter()
@@ -3950,7 +4095,7 @@ def reduce_smi_combined(
         return n
 
     _store_dir = _resolve_frame_store_dir(
-        uid, frame_qchi_store, image_cache_path, _frame_counts()
+        frame_store_uid, frame_qchi_store, image_cache_path, _frame_counts()
     )
     saxs_qchi_store = str(_store_dir / "saxs_qchi.zarr") if _store_dir is not None else None
     waxs_qchi_store = str(_store_dir / "waxs_qchi.zarr") if _store_dir is not None else None
@@ -4045,6 +4190,9 @@ def reduce_smi_combined(
 
         saxs_result = integrate_saxs(
             saxs_raw=saxs_raw,
+            background=saxs_kw.get('background'),
+            background_region=saxs_kw.get('background_region'),
+            background_scale=saxs_kw.get('background_scale'),
             mask=saxs_mask_array,
             n_q=n_q,
             n_chi=n_chi,
@@ -4161,6 +4309,9 @@ def reduce_smi_combined(
         t_waxs_start = _time.perf_counter()
         waxs_result = integrate_waxs(
             waxs_raw=waxs_raw,
+            background=waxs_kw.get('background'),
+            background_region=waxs_kw.get('background_region'),
+            background_scale=waxs_kw.get('background_scale'),
             mask_fn=waxs_mask_fn,
             n_q=n_q,
             n_chi=n_chi,
@@ -4259,6 +4410,16 @@ def reduce_smi_combined(
             "q_margin_fraction": saxs_q_margin_fraction,
         },
     }
+    if 'source_frame_range' in scan_info:
+        reduction_parameters['source_frame_range'] = scan_info['source_frame_range']
+    for detector, options, output in [('saxs', saxs_kw, saxs_result), ('waxs', waxs_kw, waxs_result)]:
+        if options.get('background') is not None and output is not None:
+            bg = np.ascontiguousarray(options['background'])
+            reduction_parameters['corrections'][detector + '_background'] = {
+                'sha256': hashlib.sha256(bg).hexdigest(), 'dtype': str(bg.dtype), 'shape': bg.shape,
+                'applied_scale': output['iq_frames'].background_scale.values.tolist(),
+                'source': options.get('background_source'),
+            }
     if saxs_geo is not None:
         reduction_parameters["saxs"] = {
             "detector": "pil2M",
@@ -4305,6 +4466,8 @@ def reduce_smi_combined(
         )
         reduction_parameters["waxs"] = {
             "detector": "pil900KW",
+            "center_reference": waxs_cal.center_reference,
+            "solid_angle_model": waxs_cal.solid_angle_model,
             "sample_detector_distance_mm": waxs_distance_mm,
             "metadata_sample_detector_distance_mm": waxs_geo.dist_m * 1000.0,
             "pixel_size_mm": (float(waxs_cal.pixel_size_mm)

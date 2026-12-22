@@ -18,6 +18,13 @@ Do NOT use this skill for unrelated x-ray analysis, generic pyFAI work, or PyHyp
 
 ## Repo orientation
 
+For new analyses start with [analysis workflows](../../../docs/source/reference/analysis-workflows.md):
+use `reduce_all(selected_run, technique=...)` or `smi-reduce`, and the matching
+explicit array-level function for controlled geometry or fit comparisons.
+Keep unsupported physical parameters explicit; legacy agreement is distinct
+from a held-out standard or measured displacement. `smi/raw` discovery and
+bounded data reads do not require access to a publishing key.
+
 Single Python package under `src/smi_tiled/`, ~5k lines. Public API re-exported from `__init__.py`.
 
 | Module | Lines | Purpose |

@@ -58,6 +58,14 @@ from .integrator import (
 )
 
 from . import defaults
+from .analysis_io import export_dataset, load_dataset, export_columns, export_gi_npz
+from .calibration_check import check_waxs_standard
+from .profiles import radial_sector, azimuthal_profile, scattering_cake, stitch_maps, subtract_background, fit_energy_profiles
+from .spectroscopy import (attenuation_crossovers, attenuation_table, absorption_spectrum, reflectivity,
+                           reference_normalize, detector_roi, detector_linecut, pixel_rows_to_q)
+from .cdsaxs import diffraction_orders, detector_strip, fit_rotation_zero, direct_beam_center
+from .workflows import (GIExposure, integrate_gi_group, integrate_gisaxs, reduce_gi_group, reduce_xrr,
+                        reduce_nexafs, reduce_cdsaxs, reduce_transmission, reduce_all)
 
 try:
     from ._version import __version__  # populated by setuptools-scm
@@ -91,4 +99,15 @@ __all__ = [
     "merge_multiple_qchi", "merge_reduction_results",
     # Submodules
     "defaults",
+    "GIExposure", "integrate_gi_group", "reduce_gi_group", "reduce_all", "reduce_xrr",
+    "reduce_nexafs", "reduce_cdsaxs", "radial_sector", "azimuthal_profile", "scattering_cake",
+    "stitch_maps", "subtract_background", "attenuation_crossovers", "absorption_spectrum",
+    "reflectivity", "reference_normalize", "detector_roi", "diffraction_orders", "detector_strip",
+    "fit_rotation_zero",
+    "reduce_transmission", "fit_energy_profiles",
+    "export_dataset", "load_dataset", "export_columns",
+    "integrate_gisaxs", "detector_linecut", "pixel_rows_to_q",
+    "check_waxs_standard",
+    "direct_beam_center",
+    "export_gi_npz", "attenuation_table",
 ]

@@ -186,6 +186,7 @@ def fit_peak_across_frames(
     progress: Callable[[int, int], None] | None = None,
     maxfev: int = 2000,
     cancel_check_every: int = 64,
+    diagnostics: bool = False,
 ) -> dict[str, np.ndarray]:
     """Fit ``peak`` to every frame's I(q) curve.
 
@@ -203,6 +204,9 @@ def fit_peak_across_frames(
         p: np.full(n_frames, np.nan, dtype=float) for p in FIT_PARAMS
     }
     out["success"] = np.zeros(n_frames, dtype=bool)
+    if diagnostics:
+        for key in ('baseline_slope', 'baseline_intercept', 'rmse'):
+            out[key] = np.full(n_frames, np.nan)
 
     # --- fit window -------------------------------------------------------
     # The *core* is the drawn range (peak centre is constrained here).  For a
@@ -320,6 +324,9 @@ def _fit_per_frame(qs, ys_all, peak, with_baseline, core_lo, core_hi,
             out["fwhm"][i] = _fwhm(peak.model, width)
             out["area"][i] = _area(peak.model, amp, width)
             out["success"][i] = True
+            if 'rmse' in out:
+                out['rmse'][i] = np.sqrt(np.mean((func(qs[good], *popt) - yi[good])**2))
+                out['baseline_slope'][i], out['baseline_intercept'][i] = popt[3:] if with_baseline else (0.,0.)
             prev_popt = popt
         else:
             # Ran but no significant peak → report zero amplitude/area.
@@ -404,6 +411,9 @@ def _fit_linked(qs, ys_all, peak, with_baseline, core_lo, core_hi,
             out["fwhm"][i] = fwhm_star
             out["area"][i] = _area(peak.model, amp, width_star)
             out["success"][i] = True
+            if 'rmse' in out:
+                out['rmse'][i] = np.sqrt(np.mean((A @ coeffs - yi[good])**2))
+                out['baseline_slope'][i], out['baseline_intercept'][i] = coeffs[1:] if with_baseline else (0.,0.)
         else:
             out["amplitude"][i] = 0.0
             out["area"][i] = 0.0

@@ -65,3 +65,26 @@ def catalog_path_for(uid: str, proposal_id: str | None = None) -> tuple[str, ...
     if proposal_id:
         return (str(proposal_id), str(uid))
     return (str(uid),)
+
+
+def result_datasets(result):
+    """Named datasets for export/publishing; no connection, data read or write.
+
+    Keep the established transmission product names. Native technique datasets
+    carry their own coordinates and provenance and remain one labeled dataset.
+    """
+    import xarray as xr
+    from ..integrator import CombinedReductionResult, GIReductionResult
+
+    if isinstance(result, xr.Dataset):
+        return {'analysis': result}
+    if isinstance(result, GIReductionResult):
+        products = {'gi_map': result.summed_ds, 'gi_frames': result.q_chi_frames}
+    elif isinstance(result, CombinedReductionResult):
+        products = {k: getattr(result, k) for k in ('merged_iq', 'merged_qchi', 'per_frame_iq')}
+        products.update({f'per_frame_qchi/{key}': ds for key, ds in (result.per_frame_qchi or {}).items()})
+    else:
+        raise TypeError('expected a labeled analysis result')
+    products.update({f'line_cuts/{key}': ds for key, ds in (result.line_cuts or {}).items()})
+    products['peak_fits'] = result.peak_fits
+    return {name: ds for name, ds in products.items() if ds is not None}

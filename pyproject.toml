@@ -63,6 +63,7 @@ all = [
 ]
 
 [project.scripts]
+smi-reduce = "smi_tiled.reduce_cli:main"
 smi-upload = "smi_tiled.upload.cli:main"
 smi-calibrate-z = "smi_tiled.calibration.cli:main_z_scan"
 

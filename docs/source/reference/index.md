@@ -12,4 +12,5 @@ motor-conventions
 pyhyperscattering-compat
 derived-products-migration
 scan-loading-performance
+analysis-workflows
 ```
