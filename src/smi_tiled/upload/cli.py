@@ -16,7 +16,7 @@ from typing import Sequence
 def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--tiled-uri", required=True,
                    help="Writable Tiled server URI.")
-    p.add_argument("--catalog", default="smi-reduced",
+    p.add_argument("--catalog", default="smi/processed",
                    help="Catalog path within the server.")
     p.add_argument("--proposal-id", default=None,
                    help="Optional proposal-id sub-group.")
